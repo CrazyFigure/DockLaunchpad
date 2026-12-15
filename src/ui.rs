@@ -263,6 +263,8 @@ pub enum TextAlign {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GestureGlyph {
+    DownLeft,
+    DownRight,
     Left,
     Right,
     Up,
@@ -4592,6 +4594,16 @@ pub fn draw_gesture_glyph(surface: &mut Surface, cx: f32, cy: f32, size: f32, gl
         sf.thick_line(tx, ty, tx - ux * head - px * head * 0.65, ty - uy * head - py * head * 0.65, sw, blue);
     };
     match glyph {
+        GestureGlyph::DownLeft | GestureGlyph::DownRight => {
+            // 竖折从上往下起笔，箭头只标在水平段末端。
+            let dir = if glyph == GestureGlyph::DownLeft { -1.0 } else { 1.0 };
+            let start = cx - dir * r * 0.75;
+            let end = cx + dir * r * 0.75;
+            let base = cy + r * 0.75;
+            surface.thick_line(start, cy - r, start, base, sw, blue);
+            surface.thick_line(start, base, end, base, sw, blue);
+            arrow(surface, end, base, dir, 0.0);
+        }
         GestureGlyph::Left => {
             surface.thick_line(cx + r, cy, cx - r, cy, sw, blue);
             arrow(surface, cx - r, cy, -1.0, 0.0);

@@ -973,7 +973,7 @@ pub fn exe_display_name(exe: &str) -> String {
 }
 
 /// 解析窗口对应的真实应用进程（穿透 UWP `ApplicationFrameHost` 找到内部 `CoreWindow` 进程）。
-fn resolve_window_process(hwnd: HWND) -> (u32, String, String) {
+pub(crate) fn resolve_window_process(hwnd: HWND) -> (u32, String, String) {
     let pid = window_pid(hwnd);
     let exe_raw = process_image_raw(pid);
     let exe_lower = exe_raw.to_lowercase();

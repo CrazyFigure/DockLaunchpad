@@ -603,7 +603,7 @@ pub struct GesturesCfg {
     /// 是否启用全局右键手势（默认开启）。
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// 左右手势切换桌面方向是否反转（默认关闭）。
+    /// 左右手势切换应用和桌面的方向是否反转（默认关闭）。
     #[serde(default)]
     pub swap_lr: bool,
     /// 手势识别最低匹配度百分比（50..=95，默认 70）。

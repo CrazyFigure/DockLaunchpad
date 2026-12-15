@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::log;
 
+mod switcher;
+
 pub const WM_APP_GESTURE: u32 = WM_APP + 105;
 pub const WM_APP_GESTURE_HUD: u32 = WM_APP + 106;
 const MSG_ENABLE: u32 = WM_APP + 20;
@@ -39,6 +41,8 @@ pub enum Gesture {
     Up,
     UpDown,
     DownUp,
+    DownLeft,
+    DownRight,
 }
 
 impl Gesture {
@@ -49,6 +53,8 @@ impl Gesture {
             Gesture::Up => 3,
             Gesture::UpDown => 4,
             Gesture::DownUp => 5,
+            Gesture::DownLeft => 6,
+            Gesture::DownRight => 7,
         }
     }
 
@@ -59,6 +65,8 @@ impl Gesture {
             3 => Some(Gesture::Up),
             4 => Some(Gesture::UpDown),
             5 => Some(Gesture::DownUp),
+            6 => Some(Gesture::DownLeft),
+            7 => Some(Gesture::DownRight),
             _ => None,
         }
     }
@@ -66,20 +74,10 @@ impl Gesture {
     /// 返回实时轨迹浮窗展示的简洁动作名称。
     pub fn hud_label(self, swap_lr: bool, launchpad_visible: bool) -> &'static str {
         match self {
-            Gesture::Left => {
-                if swap_lr {
-                    "← 向左切桌面"
-                } else {
-                    "← 向右切桌面"
-                }
-            }
-            Gesture::Right => {
-                if swap_lr {
-                    "→ 向右切桌面"
-                } else {
-                    "→ 向左切桌面"
-                }
-            }
+            Gesture::Left => if swap_lr { "← 上一个应用" } else { "← 下一个应用" },
+            Gesture::Right => if swap_lr { "→ 下一个应用" } else { "→ 上一个应用" },
+            Gesture::DownLeft => if swap_lr { "↲ 向左切桌面" } else { "↲ 向右切桌面" },
+            Gesture::DownRight => if swap_lr { "↳ 向右切桌面" } else { "↳ 向左切桌面" },
             Gesture::Up => "切换窗口",
             Gesture::UpDown => {
                 if launchpad_visible {
@@ -654,6 +652,8 @@ fn templates() -> &'static [GestureTemplate] {
         vec![
             build_template(Gesture::Left, false, &[(100.0, 0.0), (0.0, 0.0)]),
             build_template(Gesture::Right, false, &[(0.0, 0.0), (100.0, 0.0)]),
+            build_template(Gesture::DownLeft, true, &[(0.0, 0.0), (0.0, 100.0), (-100.0, 100.0)]),
+            build_template(Gesture::DownRight, true, &[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0)]),
             build_template(Gesture::Up, false, &[(0.0, 100.0), (0.0, 0.0)]),
             build_template(Gesture::UpDown, true, &[(0.0, 100.0), (25.0, 0.0), (50.0, 100.0)]),
             build_template(Gesture::UpDown, true, &[(0.0, 80.0), (50.0, 0.0), (100.0, 80.0)]),
@@ -751,8 +751,22 @@ fn score_pts_with_tip(
         return None;
     }
 
-    let mut best_by_gesture = [0.0f32; 5];
+    // 竖折须有两段独立位移。按弧长检查拐点，防止斜直线、短尾抖动和下上手势误切桌面。
+    let (x0, y0) = resampled[0];
+    let (x1, y1) = resampled[N_PTS - 1];
+    let min_leg = 28.0 * dpi_scale.max(1.0);
+    let fold = resampled.iter().any(|&(x, y)| {
+        let down = y - y0;
+        let across = (x1 - x).abs();
+        down >= min_leg && across >= min_leg
+            && (x - x0).abs() <= down * 0.4 && (y1 - y).abs() <= across * 0.4
+            && total_len <= (down + across) * 1.25
+    });
+    let mut best_by_gesture = [0.0f32; 7];
     for tmpl in templates() {
+        if matches!(tmpl.gesture, Gesture::DownLeft | Gesture::DownRight) && !fold {
+            continue;
+        }
         let sf = if tmpl.is_chevron { sf_chev } else { sf_line };
         if sf <= 0.0 {
             continue;
@@ -798,7 +812,7 @@ fn recognize_pts_with_tip(
         .and_then(|(g, score)| if score >= threshold { Some(g) } else { None })
 }
 
-/// 按指定匹配度阈值（百分比）与显示器 DPI 缩放比例识别五种预设手势。
+/// 按指定匹配度阈值（百分比）与显示器 DPI 缩放比例识别七种预设手势。
 pub fn recognize_pts_with(pts: &[POINT], min_pct: u8, dpi_scale: f32) -> Option<Gesture> {
     recognize_pts_with_tip(pts, None, min_pct, dpi_scale)
 }
@@ -843,29 +857,20 @@ fn replay_click() {
     }
 }
 
-/// 异步执行手势对应的系统快捷键，避免阻塞主界面消息循环与手势钩子。
+/// 异步执行手势对应的动作，避免阻塞主界面消息循环与手势钩子。
 pub fn perform_async(g: Gesture, swap_lr: bool) {
     let _ = sender_tx().send(SenderCmd::Perform(g, swap_lr));
 }
 
-/// 执行手势对应的系统快捷键（支持左右切桌面方向反转）。
+/// 执行手势对应的动作（支持左右切桌面方向反转）。
 pub fn perform(g: Gesture, swap_lr: bool) {
     let (lctrl, lalt, lwin, tab, left, right) = (0xA2u16, 0xA4u16, 0x5Bu16, 0x09u16, 0x25u16, 0x27u16);
     unsafe {
         match g {
-            Gesture::Left => {
-                let arrow = if swap_lr { left } else { right };
-                send(&[
-                    key(lctrl, false),
-                    key(lwin, false),
-                    key(arrow, false),
-                    key(arrow, true),
-                    key(lwin, true),
-                    key(lctrl, true),
-                ]);
-            }
-            Gesture::Right => {
-                let arrow = if swap_lr { right } else { left };
+            // 直划交给独立动画线程，右键回放无需等待过渡完成。
+            Gesture::Left | Gesture::Right => switcher::request((g == Gesture::Left) ^ swap_lr),
+            Gesture::DownLeft | Gesture::DownRight => {
+                let arrow = if (g == Gesture::DownLeft) ^ swap_lr { right } else { left };
                 send(&[
                     key(lctrl, false),
                     key(lwin, false),
@@ -1026,6 +1031,19 @@ mod tests {
 
     fn pt(x: i32, y: i32) -> POINT {
         POINT { x, y }
+    }
+
+    #[test]
+    fn vertical_folds_require_both_legs() {
+        for (sign, expected) in [(-1, Gesture::DownLeft), (1, Gesture::DownRight)] {
+            assert_eq!(Gesture::from_id(expected.id()), Some(expected));
+            for scale in [1, 2] {
+                let path = [pt(0, 0), pt(3, 90 * scale), pt(sign * 70 * scale, 95 * scale)];
+                assert_eq!(recognize_pts_with(&path, 70, scale as f32), Some(expected));
+            }
+            assert_eq!(recognize_pts_with(&[pt(0, 0), pt(0, 120), pt(sign * 12, 120)], 50, 1.0), None);
+            assert_eq!(recognize_pts_with(&[pt(0, 0), pt(sign * 100, 100)], 70, 1.0), None);
+        }
     }
 
     #[test]

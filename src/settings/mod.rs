@@ -2680,25 +2680,26 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
     }
 }
 
-const GESTURE_CARDS: [(GestureGlyph, &str, &str); 5] = [
-    (GestureGlyph::Left, "左滑\n上一桌面", "按住右键向左快速滑动：切换上一个虚拟桌面"),
-    (GestureGlyph::Right, "右滑\n下一桌面", "按住右键向右快速滑动：切换下一个虚拟桌面"),
-    (GestureGlyph::Up, "上滑\n显示启动台", "按住右键向上快速滑动：打开/切换启动台"),
-    (GestureGlyph::UpDown, "上下\n任务视图", "按住右键先上后下滑动：打开 Windows 任务视图"),
-    (GestureGlyph::DownUp, "下上\n显示桌面", "按住右键先下后上滑动：最小化并显示桌面"),
+// 卡片只标明动作类别，反转方向时仍与实际操作一致。
+const GESTURE_CARDS: [(GestureGlyph, &str, &str); 7] = [
+    (GestureGlyph::Left, "左滑\n切换应用", "按住右键向左滑动切换应用，默认前进"),
+    (GestureGlyph::Right, "右滑\n切换应用", "按住右键向右滑动切换应用，默认返回"),
+    (GestureGlyph::DownLeft, "下左折\n切换桌面", "按住右键先向下再向左滑动，默认切到右侧桌面"),
+    (GestureGlyph::DownRight, "下右折\n切换桌面", "按住右键先向下再向右滑动，默认切到左侧桌面"),
+    (GestureGlyph::Up, "上滑\n切换窗口", "按住右键上滑打开窗口切换器"),
+    (GestureGlyph::UpDown, "上下\n启动台", "按住右键先上后下滑动，打开或收起启动台"),
+    (GestureGlyph::DownUp, "下上\n任务视图", "按住右键先下后上滑动，打开 Windows 任务视图"),
 ];
 
-fn gesture_card_rects(row: RECT, scale: f32) -> [RECT; 5] {
+/// 命中区域和绘制共用同一份等分布局，避免缩放取整误差集中到最后一项。
+fn gesture_card_rects(row: RECT, scale: f32) -> [RECT; GESTURE_CARDS.len()] {
     let gap = (8.0 * scale).round() as i32;
-    let total_w = (row.right - row.left).max(100);
-    let card_w = ((total_w - gap * 4) / 5).max(40);
-    let mut out = [RECT::default(); 5];
-    for i in 0..5 {
-        let left = row.left + i as i32 * (card_w + gap);
-        let right = if i == 4 { row.right } else { left + card_w };
-        out[i] = rc(left, row.top, right, row.bottom);
-    }
-    out
+    let n = GESTURE_CARDS.len() as i32;
+    let span = row.right - row.left + gap;
+    std::array::from_fn(|i| {
+        let x = |k: usize| row.left + k as i32 * span / n;
+        rc(x(i), row.top, x(i + 1) - gap, row.bottom)
+    })
 }
 
 fn paint_gesture_cards(dlg: &Dlg, sf: &mut Surface, dc: HDC, g: &Geom) {
@@ -2724,7 +2725,11 @@ fn paint_gesture_cards(dlg: &Dlg, sf: &mut Surface, dc: HDC, g: &Geom) {
         sf.fill_circle(cx, cy, badge_r, accent_alpha(p, dlg.dark, 0.18));
         draw_gesture_glyph(sf, cx, cy, 24.0 * s, GESTURE_CARDS[i].0, s);
         let tr = rc(r.left + dlg.px(6.0), r.top + dlg.px(58.0), r.right - dlg.px(6.0), r.bottom - dlg.px(8.0));
-        draw_text(dc, GESTURE_CARDS[i].1, dlg.font_sub, &tr, p.text, TextAlign::Center, false, false);
+        // draw_text 使用单行模式，分别居中绘制手势名和动作名。
+        let mid = (tr.top + tr.bottom) / 2;
+        for (line, rect) in GESTURE_CARDS[i].1.lines().zip([RECT { bottom: mid, ..tr }, RECT { top: mid, ..tr }]) {
+            draw_text(dc, line, dlg.font_sub, &rect, p.text, TextAlign::Center, false, false);
+        }
     }
 }
 
@@ -3708,6 +3713,30 @@ mod tests {
         dlg.program_list_mut(&mut cfg).push("editor.exe".into());
         assert!(cfg.general.remote_apps.is_empty());
         assert_eq!(cfg.topbar.adaptive_color_exclude, ["editor.exe"]);
+    }
+
+    #[test]
+    fn gesture_cards_fit_at_common_scales() {
+        // 默认窗口宽 880dp，扣除侧栏和两侧留白后可用 638dp。
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut dlg = Dlg::new(std::ptr::null_mut(), scale, &Config::default());
+            dlg.rebuild_fonts();
+            let row = rc(0, 0, dlg.px(638.0), dlg.px(114.0));
+            assert!(dlg.target.ensure(row.right, row.bottom));
+            let mut sf = dlg.target.surface().unwrap();
+            paint_gesture_cards(&dlg, &mut sf, dlg.dc(), &Geom { row, ..Default::default() });
+            let cards = gesture_card_rects(row, scale);
+            assert_eq!(cards.last().unwrap().right, row.right);
+            assert!(cards.windows(2).all(|pair| pair[0].right < pair[1].left));
+            for (card, (_, label, _)) in cards.iter().zip(GESTURE_CARDS) {
+                for line in label.lines() {
+                    let (w, h) = measure_text(dlg.dc(), line, dlg.font_sub);
+                    assert!(w > 0 && w <= card.right - card.left - dlg.px(6.0) * 2);
+                    assert!(h > 0 && h <= dlg.px(24.0));
+                }
+            }
+            dlg.destroy_fonts();
+        }
     }
 
     #[test]
