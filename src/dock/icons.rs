@@ -2574,6 +2574,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要本机已安装 OpenAI Codex UWP 应用"]
     fn packaged_uwp_chatgpt_extract_when_installed() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         let Some((px, w, h)) = extract("uwp:OpenAI.Codex_2p2nqsd0c76g0!App", DOCK_ICON_SRC_SIZE) else {

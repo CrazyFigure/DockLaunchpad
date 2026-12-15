@@ -2293,13 +2293,22 @@ mod tests {
 
             let ime = ImmGetDefaultIMEWnd(hwnd);
             if !ime.is_invalid() {
+                let has_zh_ime = open_key(
+                    HKEY_CURRENT_USER,
+                    "Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem\\0x00000804\\{34745C63-B2F0-4784-8B67-5E12C8701A31}",
+                )
+                .is_some();
                 assert!(set_ime_native(hwnd, true));
                 assert_eq!(query_ime_native(hwnd), Some(true));
-                assert_eq!(ime_label(hwnd), "中");
+                if has_zh_ime {
+                    assert_eq!(ime_label(hwnd), "中");
+                }
 
                 assert!(set_ime_native(hwnd, false));
                 assert_eq!(query_ime_native(hwnd), Some(false));
-                assert_eq!(ime_label(hwnd), "英");
+                if has_zh_ime {
+                    assert_eq!(ime_label(hwnd), "英");
+                }
             }
             let _ = DestroyWindow(hwnd);
         }

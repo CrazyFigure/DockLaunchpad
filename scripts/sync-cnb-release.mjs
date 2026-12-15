@@ -4,7 +4,7 @@ import { basename } from 'node:path';
 
 const CNB_API = 'https://api.cnb.cool';
 const CNB_REPOSITORY = 'crazy-figure/DockLaunchpad';
-const token = process.env.CNB_TOKEN;
+const token = process.env.CNB_TOKEN?.trim();
 
 // CNB OpenAPI 的读写请求统一走仓库路径，允许首次发布时查不到现有 Release。
 async function request(method, endpoint, body, allowNotFound = false) {

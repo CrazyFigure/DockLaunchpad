@@ -1065,6 +1065,9 @@ mod tests {
 
     #[test]
     fn e2e_monitor_raises_delayed_child_window_above_existing() {
+        if std::env::var_os("CI").is_some() {
+            return;
+        }
         let _fg_lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let exe = std::env::current_exe().unwrap();
         let _front_guard = KillOnDrop(

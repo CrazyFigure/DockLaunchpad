@@ -43,6 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           : "${CNB_TOKEN:?请配置 CNB_TOKEN 仓库密钥}"
+          CNB_TOKEN="$(printf '%s' "$CNB_TOKEN" | tr -d '\r\n')"
           git fetch --force --prune --prune-tags origin
           git update-ref --no-deref -d refs/remotes/origin/HEAD
           # 通过临时凭据助手传递令牌，避免将令牌写入仓库地址或 Git 配置。

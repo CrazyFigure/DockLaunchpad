@@ -1178,6 +1178,6 @@ mod tests {
             r"c:\software\wemeet\wemeetapp.exe"
         );
         assert!(!is_process_elevated(0));
-        assert!(!is_process_elevated(std::process::id()));
+        assert_eq!(is_process_elevated(std::process::id()), crate::win32::is_process_elevated());
     }
 }
