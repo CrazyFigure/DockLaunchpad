@@ -1,4 +1,4 @@
-//! 7 个设置页的行定义（macOS 系统设置：左侧分组导航 + 右侧圆角卡片）。
+//! 设置页的行定义（macOS 系统设置：左侧分组导航 + 右侧圆角卡片）。
 
 use super::fields::Field;
 use super::Page;
@@ -13,7 +13,7 @@ pub enum Row {
     Choice(Field),
     Slider(Field),
     Hotkey(Field),
-    /// 右侧按钮：(动作 id, 标签)。1 打开启动文件夹，9 恢复默认，10 扫描，11 重建图标缓存，12 添加手动应用
+    /// 右侧按钮：(动作 id, 标签)。1 打开启动文件夹，9 恢复默认
     Button(u32, &'static str),
     /// 开机启动状态行（动态文案）+ 切换按钮
     Startup,
@@ -25,8 +25,8 @@ pub enum Row {
     TrayList,
     /// 当前页的程序名单（通用页远控适配 或 顶部栏最大化取色排除）
     Exclude,
-    /// 启动台内嵌「图标管理」工作台
-    LpApps,
+    /// 启动台三个等宽快捷按钮共用一行
+    QuickActions,
     /// 鼠标手势说明卡片组（5 张）
     GestureCards,
     /// 关于与更新
@@ -112,11 +112,11 @@ pub fn rows(page: Page) -> Vec<Row> {
             Row::Toggle(Field::LpEventWatch),
             Row::Toggle(Field::LpRefreshChangedIcons),
             Row::Section("快捷操作"),
-            Row::Button(10, "立即扫描应用"),
-            Row::Button(11, "重建图标缓存"),
-            Row::Button(12, "添加手动应用"),
+            Row::QuickActions,
             Row::Button(9, "恢复本页默认设置"),
         ],
+        // 图标管理自行绘制分类和应用列表，无通用设置行。
+        Page::IconManager => Vec::new(),
         Page::Gestures => vec![
             Row::Section("触控手势"),
             Row::Toggle(Field::GesturesEnabled),
@@ -139,8 +139,4 @@ pub fn rows(page: Page) -> Vec<Row> {
         ],
         Page::About => vec![Row::About],
     }
-}
-
-pub fn launchpad_apps_rows() -> Vec<Row> {
-    vec![Row::LpApps]
 }

@@ -84,16 +84,18 @@ pub enum Page {
     Dock,
     Topbar,
     Launchpad,
+    IconManager,
     Gestures,
     Appearance,
     About,
 }
 
-const NAV: [(Page, &str); 7] = [
+const NAV: [(Page, &str); 8] = [
     (Page::General, "通用"),
     (Page::Dock, "底部Dock栏"),
     (Page::Topbar, "顶部菜单栏"),
     (Page::Launchpad, "启动台"),
+    (Page::IconManager, "图标管理"),
     (Page::Gestures, "鼠标手势"),
     (Page::Appearance, "外观"),
     (Page::About, "关于"),
@@ -123,11 +125,6 @@ fn hotkey_slot(f: Field) -> HotkeySlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LpSubTab {
-    General,
-    Apps,
-}
 
 // ---------- 命中 ----------
 
@@ -149,7 +146,6 @@ enum Hit {
     DragBar,
     Close,
     Nav(Page),
-    LpSubTab(LpSubTab),
     LpApps(AppsHit),
     GestureCard(u8),
     Toggle(Field),
@@ -363,7 +359,6 @@ struct Dlg {
     tray_scroll: usize,
     exclude_scroll: usize,
     remote_choices: Vec<String>,
-    lp_subtab: LpSubTab,
     lp_apps: LpAppsState,
     update: ChangelogState,
 }
@@ -375,8 +370,7 @@ struct Layout {
     sidebar_w: i32,
     header_h: i32,
     close: RECT,
-    nav: [RECT; 7],
-    lp_subtabs: [RECT; 2],
+    nav: [RECT; NAV.len()],
     lp_apps: AppsLayout,
     content: RECT,
     track: RECT,
@@ -707,7 +701,6 @@ impl Dlg {
             tray_scroll: 0,
             exclude_scroll: 0,
             remote_choices: Vec::new(),
-            lp_subtab: LpSubTab::General,
             lp_apps: LpAppsState::default(),
             update,
         }
@@ -790,15 +783,11 @@ impl Dlg {
                 cfg.general.remote_apps.iter().cloned().chain(running)
             );
         }
-        if page != Page::Launchpad || self.lp_subtab != LpSubTab::Apps {
+        if page != Page::IconManager {
             self.lp_apps.hide_search();
         }
         self.page = page;
-        self.rows = if page == Page::Launchpad && self.lp_subtab == LpSubTab::Apps {
-            Vec::new()
-        } else {
-            pages::rows(page)
-        };
+        self.rows = pages::rows(page);
         self.scroll = 0;
         self.scroll_f = 0.0;
         self.scroll_target = 0.0;
@@ -983,7 +972,7 @@ impl Dlg {
     fn scrollbar_spec(&self, dc: HDC, app: &App, l: &Layout, kind: ScrollBarKind) -> Option<ScrollBarSpec> {
         match kind {
             ScrollBarKind::Page => {
-                if self.page == Page::About || (self.page == Page::Launchpad && self.lp_subtab == LpSubTab::Apps) || l.max_scroll <= 0 {
+                if self.page == Page::About || self.page == Page::IconManager || l.max_scroll <= 0 {
                     return None;
                 }
                 let pad_x = self.px(5.0);
@@ -1055,7 +1044,7 @@ impl Dlg {
                 })
             }
             ScrollBarKind::CatList => {
-                if self.page != Page::Launchpad || self.lp_subtab != LpSubTab::Apps {
+                if self.page != Page::IconManager {
                     return None;
                 }
                 let total = self.lp_apps.categories.len();
@@ -1074,7 +1063,7 @@ impl Dlg {
                 })
             }
             ScrollBarKind::AppList => {
-                if self.page != Page::Launchpad || self.lp_subtab != LpSubTab::Apps {
+                if self.page != Page::IconManager {
                     return None;
                 }
                 let total = self.lp_apps.tree_rows.len();
@@ -1240,6 +1229,7 @@ impl Dlg {
             Row::Section(_) => self.px(30.0),
             Row::Info(text) => self.px(22.0) + measure_wrapped_text_height(dc, text, self.font_sub, (width - self.px(32.0)).max(1)),
             Row::GestureCards => self.px(114.0),
+            Row::QuickActions => self.px(56.0),
             // 按各自可见行数计算列表容器高度，避免托盘列表受 Dock 行数调整影响
             Row::DockList | Row::TrayList | Row::Exclude => {
                 self.px(44.0 + 10.0) + self.px(LIST_ROW_DP) * list_visible(row) as i32
@@ -1258,19 +1248,11 @@ impl Dlg {
         let sidebar_w = self.px(196.0);
         let header_h = self.px(48.0);
         let close = rc(w - self.px(14.0) - self.px(28.0), (header_h - self.px(28.0)) / 2, w - self.px(14.0), (header_h + self.px(28.0)) / 2);
-        let mut nav = [RECT::default(); 7];
+        let mut nav = [RECT::default(); NAV.len()];
         for (i, slot) in nav.iter_mut().enumerate() {
             let top = header_h + self.px(10.0) + i as i32 * (self.px(36.0) + self.px(4.0));
             *slot = rc(self.px(10.0), top, sidebar_w - self.px(10.0), top + self.px(36.0));
         }
-        let sub_w = self.px(92.0);
-        let sub_h = self.px(28.0);
-        let sub_top = (header_h - sub_h) / 2;
-        let sub_right = close.left - self.px(14.0);
-        let lp_subtabs = [
-            rc(sub_right - sub_w * 2 - self.px(4.0), sub_top, sub_right - sub_w - self.px(4.0), sub_top + sub_h),
-            rc(sub_right - sub_w, sub_top, sub_right, sub_top + sub_h),
-        ];
         let content = rc(sidebar_w + self.px(20.0), header_h + self.px(14.0), w - self.px(24.0), h - self.px(14.0));
         let track = rc(w - self.px(15.0), content.top, w - self.px(8.0), content.bottom);
         let lp_apps = self.lp_apps.layout(content, self.scale);
@@ -1304,7 +1286,7 @@ impl Dlg {
                 if let Some(t) = card_top.take() {
                     cards.push(rc(x0, t, x1, card_bot));
                 }
-                if !matches!(row, Row::Section(_) | Row::GestureCards | Row::LpApps) {
+                if !matches!(row, Row::Section(_) | Row::GestureCards) {
                     cards.push(rc(x0, y, x1, y + hgt));
                 }
             }
@@ -1338,7 +1320,7 @@ impl Dlg {
             about.log_view = rc(about.log.left + p(12.0), about.log.top + p(40.0), about.log.right - p(12.0), about.log.bottom - p(8.0));
         }
 
-        Layout { w, h, sidebar_w, header_h, close, nav, lp_subtabs, lp_apps, content, track, cards, rows, total_h, max_scroll, about }
+        Layout { w, h, sidebar_w, header_h, close, nav, lp_apps, content, track, cards, rows, total_h, max_scroll, about }
     }
 
     fn list_rows(&self, list: RECT, n: usize, scroll: usize, visible: usize) -> Vec<RECT> {
@@ -1504,18 +1486,10 @@ impl Dlg {
                 return Hit::Nav(NAV[i].0);
             }
         }
-        if self.page == Page::Launchpad {
-            if inside(&l.lp_subtabs[0], x, y) {
-                return Hit::LpSubTab(LpSubTab::General);
-            }
-            if inside(&l.lp_subtabs[1], x, y) {
-                return Hit::LpSubTab(LpSubTab::Apps);
-            }
-        }
         if self.page == Page::About {
             return self.about_hit(l, dc, x, y);
         }
-        if self.page == Page::Launchpad && self.lp_subtab == LpSubTab::Apps {
+        if self.page == Page::IconManager {
             if inside(&l.content, x, y) {
                 return match self.lp_apps.hit_test(&l.lp_apps, self.scale, x, y) {
                     AppsHit::CatScrollBar => Hit::ScrollBar(ScrollBarKind::CatList),
@@ -1556,6 +1530,9 @@ impl Dlg {
                     let rects = gesture_card_rects(g.row, self.scale);
                     rects.iter().position(|cr| inside(cr, x, y)).map(|i| Hit::GestureCard(i as u8)).unwrap_or(Hit::None)
                 }
+                // 按钮之间的留白不触发操作。
+                Row::QuickActions => quick_buttons(g.row, self.scale).into_iter()
+                    .find(|(_, _, r)| inside(r, x, y)).map_or(Hit::None, |(id, _, _)| Hit::Button(id)),
                 Row::Button(id, _) => Hit::Button(*id),
                 Row::DockList => {
                     if let Some(b) = g.small[4] { if inside(&b, x, y) { return Hit::DockUp } }
@@ -1687,13 +1664,6 @@ impl Dlg {
     fn focusables(&self, l: &Layout, dc: HDC, app: &App) -> Vec<Hit> {
         let mut v = vec![Hit::Close];
         v.extend(NAV.iter().map(|(p, _)| Hit::Nav(*p)));
-        if self.page == Page::Launchpad {
-            v.push(Hit::LpSubTab(LpSubTab::General));
-            v.push(Hit::LpSubTab(LpSubTab::Apps));
-            if self.lp_subtab == LpSubTab::Apps {
-                return v;
-            }
-        }
         if self.page == Page::About {
             v.push(Hit::UpdateBtn);
             v.push(Hit::UpdateToggle);
@@ -1713,6 +1683,7 @@ impl Dlg {
                 }
                 Row::Slider(f) => v.push(Hit::Slider(*f)),
                 Row::Hotkey(f) => v.push(Hit::Hotkey(*f)),
+                Row::QuickActions => v.extend(QUICK_ACTIONS.map(|(id, _)| Hit::Button(id))),
                 Row::Button(id, _) => v.push(Hit::Button(*id)),
                 Row::DockList => {
                     for h in [Hit::DockAdd, Hit::DockUp, Hit::DockDown, Hit::DockRemove, Hit::DockReset] {
@@ -1768,8 +1739,6 @@ impl Dlg {
             }
             Hit::Slider(f) => (g.slider.map(|(t, _)| t).unwrap_or(g.row), f.tip().to_string()),
             Hit::Hotkey(f) => (g.badge, format!("{}：点击后按下新的组合键；Esc 取消，Backspace 恢复默认", f.title())),
-            Hit::LpSubTab(LpSubTab::General) => (l.lp_subtabs[0], "启动台网格、图标样式、快捷键与后台扫描设置".to_string()),
-            Hit::LpSubTab(LpSubTab::Apps) => (l.lp_subtabs[1], "按分类勾选展示在启动台中的应用，支持搜索与手动添加".to_string()),
             Hit::LpApps(ah) => {
                 let (r, tip) = self.lp_apps.tip_for(&l.lp_apps, ah)?;
                 (r, tip.to_string())
@@ -1780,7 +1749,8 @@ impl Dlg {
                 (rects[idx], GESTURE_CARDS[idx].2.to_string())
             }
             Hit::Button(id) => (
-                g.button,
+                quick_buttons(g.row, self.scale).into_iter()
+                    .find(|&(key, _, _)| key == id).map_or(g.button, |(_, _, r)| r),
                 match id {
                     1 => "打开 Windows 启动文件夹，可手动删除或恢复快捷方式",
                     9 => "仅恢复本页设置，不影响其他页面",
@@ -1863,6 +1833,7 @@ impl Dlg {
             (Row::Slider(a), Hit::Slider(b)) => *a == b,
             (Row::Hotkey(a), Hit::Hotkey(b)) => *a == b,
             (Row::GestureCards, Hit::GestureCard(_)) => true,
+            (Row::QuickActions, Hit::Button(b)) => QUICK_ACTIONS.iter().any(|&(id, _)| id == b),
             (Row::Button(id, _), Hit::Button(b)) => *id == b,
             (Row::Startup, Hit::Startup) => true,
             (Row::DockList, Hit::DockRow(_) | Hit::DockUp | Hit::DockDown | Hit::DockRemove | Hit::DockAdd | Hit::DockReset) => true,
@@ -1885,28 +1856,8 @@ impl Dlg {
                 if p == Page::Topbar {
                     app.refresh_tray();
                     self.tray_scroll = self.tray_scroll.min(tray_source(app).len().saturating_sub(TRAY_VISIBLE));
-                } else if p == Page::Launchpad && self.lp_subtab == LpSubTab::Apps {
+                } else if p == Page::IconManager {
                     self.lp_apps.rebuild_groups(app);
-                }
-            }
-            Hit::LpSubTab(tab) => {
-                if self.lp_subtab != tab {
-                    self.lp_subtab = tab;
-                    self.scroll = 0;
-                    self.scroll_f = 0.0;
-                    self.scroll_target = 0.0;
-                    self.stop_scroll_timer();
-                    self.hover = Hit::None;
-                    self.hover_row = None;
-                    self.tip_pending = None;
-                    self.tip_visible = None;
-                    if tab == LpSubTab::Apps {
-                        self.rows.clear();
-                        self.lp_apps.rebuild_groups(app);
-                    } else {
-                        self.lp_apps.hide_search();
-                        self.rows = pages::rows(Page::Launchpad);
-                    }
                 }
             }
             Hit::LpApps(ah) => {
@@ -2194,6 +2145,26 @@ impl Dlg {
 
 // ---------- 绘制 ----------
 
+// 沿用原有动作编号，绘制、提示、点击和键盘导航按相同顺序排列。
+const QUICK_ACTIONS: [(u32, &str); 3] = [
+    (10, "立即扫描应用"),
+    (11, "重建图标缓存"),
+    (12, "添加手动应用"),
+];
+
+/// 左右对齐卡片内边距，按累计宽度取整，避免不同缩放下末列错位。
+fn quick_buttons(row: RECT, scale: f32) -> [(u32, &'static str, RECT); QUICK_ACTIONS.len()] {
+    let pad = (16.0 * scale).round() as i32;
+    let gap = (10.0 * scale).round() as i32;
+    let inset = (12.0 * scale).round() as i32;
+    let width = row.right - row.left - 2 * pad + gap;
+    let edge = |i: usize| row.left + pad + width * i as i32 / QUICK_ACTIONS.len() as i32;
+    std::array::from_fn(|i| {
+        let (id, text) = QUICK_ACTIONS[i];
+        (id, text, rc(edge(i), row.top + inset, edge(i + 1) - gap, row.bottom - inset))
+    })
+}
+
 fn is_card_row(row: &Row) -> bool {
     matches!(row, Row::Toggle(_) | Row::Choice(_) | Row::Slider(_) | Row::Hotkey(_) | Row::Button(..) | Row::Startup)
 }
@@ -2207,6 +2178,7 @@ fn nav_glyph(page: Page) -> Glyph {
         Page::Dock => Glyph::ControlCenter,
         Page::Topbar => Glyph::Sun,
         Page::Launchpad => Glyph::AppGrid,
+        Page::IconManager => Glyph::Folder,
         Page::Appearance => Glyph::Moon,
         _ => Glyph::Gear,
     }
@@ -2219,6 +2191,7 @@ fn nav_badge_color(page: Page) -> Rgba {
         Page::Dock => rgb(0x007AFF, 1.0),
         Page::Topbar => rgb(0x5856D6, 1.0),
         Page::Launchpad => rgb(0x34C759, 1.0),
+        Page::IconManager => rgb(0x00A89D, 1.0),
         Page::Gestures => rgb(0xFF9500, 1.0),
         Page::Appearance => rgb(0xAF52DE, 1.0),
         Page::About => rgb(0x32ADE6, 1.0),
@@ -2325,7 +2298,7 @@ fn render_surface(dlg: &mut Dlg, app: &mut App) -> Option<(HDC, i32, i32)> {
     if dlg.page == Page::About {
         dlg.lp_apps.hide_search();
         paint_about(dlg, app, &l, &mut sf, dc);
-    } else if dlg.page == Page::Launchpad && dlg.lp_subtab == LpSubTab::Apps {
+    } else if dlg.page == Page::IconManager {
         dlg.lp_apps.ensure_search_edit(
             dlg.hwnd,
             crate::win32::hinstance(),
@@ -2400,38 +2373,8 @@ fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
     sf.fill_rect(&rc(0, 0, l.sidebar_w, l.h), p.sidebar);
     sf.fill_rect(&rc(l.sidebar_w, 0, l.sidebar_w + 1, l.h), p.separator);
     draw_text(dc, "DockLaunchpad", dlg.font_title, &rc(dlg.px(16.0), 0, l.sidebar_w - dlg.px(8.0), l.header_h), p.text, TextAlign::Left, true, false);
-    let title_right = if dlg.page == Page::Launchpad {
-        l.lp_subtabs[0].left - dlg.px(12.0)
-    } else {
-        l.close.left - dlg.px(12.0)
-    };
+    let title_right = l.close.left - dlg.px(12.0);
     draw_text(dc, dlg.page.title(), dlg.font_page, &rc(l.sidebar_w + dlg.px(20.0), 0, title_right, l.header_h), p.text, TextAlign::Left, true, false);
-    if dlg.page == Page::Launchpad {
-        let seg_bg = rc(
-            l.lp_subtabs[0].left - dlg.px(3.0),
-            l.lp_subtabs[0].top - dlg.px(3.0),
-            l.lp_subtabs[1].right + dlg.px(3.0),
-            l.lp_subtabs[1].bottom + dlg.px(3.0),
-        );
-        sf.fill_rrect(&seg_bg, 8.0 * s, p.control_bg);
-        for (idx, (tab, title)) in [(LpSubTab::General, "常规与扫描"), (LpSubTab::Apps, "图标管理")].into_iter().enumerate() {
-            let r = l.lp_subtabs[idx];
-            let hit = Hit::LpSubTab(tab);
-            let sel = dlg.lp_subtab == tab;
-            let hov = dlg.hover == hit;
-            let prs = dlg.pressed == hit;
-            if sel {
-                sf.fill_rrect(&r, 6.0 * s, p.card);
-            } else if prs {
-                sf.fill_rrect(&r, 6.0 * s, (p.text.0, p.text.1, p.text.2, 0.10));
-            } else if hov {
-                sf.fill_rrect(&r, 6.0 * s, (p.text.0, p.text.1, p.text.2, 0.05));
-            }
-            let col = if sel { p.accent } else { p.text_secondary };
-            draw_text(dc, title, dlg.font_sub, &r, col, TextAlign::Center, true, false);
-            focus_ring(dlg, sf, hit, r, s);
-        }
-    }
     sf.fill_rect(&rc(l.sidebar_w + 1, l.header_h, l.w, l.header_h + 1), p.separator);
 
     let hov = dlg.hover == Hit::Close;
@@ -2665,6 +2608,13 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
             focus_ring(dlg, sf, Hit::Hotkey(*f), g.badge, s);
         }
         Row::GestureCards => paint_gesture_cards(dlg, sf, dc, &g),
+        Row::QuickActions => {
+            for (id, text, rect) in quick_buttons(g.row, s) {
+                let hit = Hit::Button(id);
+                draw_button(sf, dc, &rect, text, dlg.font_btn, BtnStyle::Secondary, dlg.hover == hit, dlg.pressed == hit, s);
+                focus_ring(dlg, sf, hit, rect, s);
+            }
+        }
         Row::Button(id, text) => {
             if *id == 9 {
                 label("重置当前页设置");
@@ -2676,7 +2626,7 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
         Row::DockList => paint_dock_list(dlg, app, sf, dc, &g),
         Row::TrayList => paint_tray_list(dlg, app, sf, dc, &g),
         Row::Exclude => paint_exclude(dlg, &app.config, sf, dc, &g),
-        Row::LpApps | Row::About => {}
+        Row::About => {}
     }
 }
 
@@ -3358,7 +3308,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let l = dlg.layout(dc, app);
                 let reduce = app.config.appearance.reduce_motion;
-                if dlg.page == Page::Launchpad && dlg.lp_subtab == LpSubTab::Apps {
+                if dlg.page == Page::IconManager {
                     if dlg.lp_apps.scroll_wheel(&l.lp_apps, pt.x, pt.y, delta) {
                         dlg.lp_apps.request_visible_icons(app, &l.lp_apps);
                         let _ = InvalidateRect(hwnd, None, false);
@@ -3642,7 +3592,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 LRESULT(0)
             }
             WM_CTLCOLOREDIT => {
-                if dlg.page == Page::Launchpad && dlg.lp_subtab == LpSubTab::Apps {
+                if dlg.page == Page::IconManager {
                     if let Some(res) = handle_edit_ctlcolor(&dlg.lp_apps, wparam) {
                         return res;
                     }
@@ -3652,8 +3602,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
             WM_COMMAND => {
                 if hiword(wparam.0) == EN_CHANGE as u16
                     && HWND(lparam.0 as *mut _) == dlg.lp_apps.search_edit
-                    && dlg.page == Page::Launchpad
-                    && dlg.lp_subtab == LpSubTab::Apps
+                    && dlg.page == Page::IconManager
                 {
                     let dc = dlg.dc();
                     let l = dlg.layout(dc, app);
@@ -3750,12 +3699,46 @@ mod tests {
         assert_eq!(pages::rows(Page::About), vec![Row::About]);
     }
 
+    // 从图标管理返回时，三个快捷动作应共享一行，恢复默认独占下一行。
+    #[test]
+    fn launchpad_actions_survive_page_switch() {
+        let cfg = Config::default();
+        let mut dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
+        dlg.show_page(Page::IconManager, &cfg, &Default::default());
+        assert!(dlg.rows.is_empty());
+        dlg.show_page(Page::Launchpad, &cfg, &Default::default());
+        let row = dlg.rows.iter().position(|r| *r == Row::QuickActions).unwrap();
+        for id in [10, 11, 12] {
+            assert_eq!(dlg.hit_row(Hit::Button(id)), Some(row));
+        }
+        assert_eq!(dlg.hit_row(Hit::Button(9)), Some(row + 1));
+    }
+
+    // 非整数缩放时允许列宽相差一个物理像素，按钮间隙必须保持一致。
+    #[test]
+    fn quick_actions_align_at_multiple_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            let row = rc(17, 30, 17 + px(637.0), 30 + px(56.0));
+            let buttons = quick_buttons(row, scale);
+            assert_eq!(buttons[0].2.left, row.left + px(16.0));
+            assert_eq!(buttons[2].2.right, row.right - px(16.0));
+            for pair in buttons.windows(2) {
+                let (a, b) = (pair[0].2, pair[1].2);
+                assert_eq!(b.left - a.right, px(10.0));
+                assert!(((a.right - a.left) - (b.right - b.left)).abs() <= 1);
+            }
+        }
+    }
+
     #[test]
     fn nav_tabs_use_expected_labels() {
         assert_eq!(Page::General.title(), "通用");
         assert_eq!(Page::Dock.title(), "底部Dock栏");
         assert_eq!(Page::Topbar.title(), "顶部菜单栏");
         assert_eq!(Page::Launchpad.title(), "启动台");
+        assert_eq!(Page::IconManager.title(), "图标管理");
+        assert!(NAV.windows(2).any(|pair| pair[0].0 == Page::Launchpad && pair[1].0 == Page::IconManager));
         assert_eq!(Page::Gestures.title(), "鼠标手势");
         assert_eq!(Page::Appearance.title(), "外观");
         assert_eq!(Page::About.title(), "关于");
