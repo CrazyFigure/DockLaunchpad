@@ -3876,23 +3876,24 @@ impl App {
         self.close_popover_immediate();
         self.close_context_menu_immediate();
         self.close_panel_immediate();
-        if let Some(s) = self.settings.as_mut().filter(|s| s.is_open()) {
-            s.activate();
-            if let Some(p) = page {
-                s.show_page(p, &self.config, &self.snap);
+        // 新建与复用窗口共用跳转逻辑，直接进入图标管理时也能读取最新扫描结果。
+        let mut settings = match self.settings.take().filter(|s| s.is_open()) {
+            Some(mut s) => {
+                s.activate();
+                s
             }
-            return;
-        }
-        self.settings = None;
-        match crate::settings::Settings::open(self) {
-            Ok(mut s) => {
-                if let Some(p) = page {
-                    s.show_page(p, &self.config, &self.snap);
+            None => match crate::settings::Settings::open(self) {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::log::log(&format!("设置窗口创建失败: {e}"));
+                    return;
                 }
-                self.settings = Some(s);
-            }
-            Err(e) => crate::log::log(&format!("设置窗口创建失败: {e}")),
+            },
+        };
+        if let Some(p) = page {
+            settings.show_page(p, self);
         }
+        self.settings = Some(settings);
     }
 
     /// 关闭设置窗口（设置窗口 WM_CLOSE 入口）。
@@ -7318,7 +7319,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_APP_TRAY_MENU_CLOSED => app.tray.on_menu_closed(HWND(wparam.0 as *mut _)),
         WM_COMMAND if lparam.0 == 0 => app.on_tray_command(crate::win32::loword(wparam.0) as usize),
         WM_APP_UPDATE_EXIT => app.quit(),
-        WM_APP_LP_OPEN_SETTINGS => app.open_settings(Some(crate::settings::Page::Launchpad)),
+        WM_APP_LP_OPEN_SETTINGS => app.open_settings(Some(crate::settings::Page::IconManager)),
         WM_APP_LP_SYNC_SETTINGS => {
             if let Some(lp) = &app.launchpad {
                 app.config.launchpad = lp.settings.clone();

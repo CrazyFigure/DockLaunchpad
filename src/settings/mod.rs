@@ -95,7 +95,7 @@ const NAV: [(Page, &str); 8] = [
     (Page::Dock, "底部Dock栏"),
     (Page::Topbar, "顶部菜单栏"),
     (Page::Launchpad, "启动台"),
-    (Page::IconManager, "图标管理"),
+    (Page::IconManager, "启动台图标管理"),
     (Page::Gestures, "鼠标手势"),
     (Page::Appearance, "外观"),
     (Page::About, "关于"),
@@ -557,12 +557,12 @@ impl Settings {
         }
     }
 
-    pub fn show_page(&mut self, page: Page, cfg: &Config, snap: &crate::monitor::MonitorState) {
+    pub fn show_page(&mut self, page: Page, app: &App) {
         if !self.is_open() {
             return;
         }
         unsafe {
-            (*self.dlg).show_page(page, cfg, snap);
+            (*self.dlg).navigate(page, app);
         }
         self.invalidate();
     }
@@ -771,6 +771,14 @@ impl Dlg {
         self.destroy_fonts();
         self.color_text = None;
         self.target.release();
+    }
+
+    /// 侧栏与启动台直接跳转共用入口，进入图标管理时立即加载分类，无需等下一轮扫描。
+    fn navigate(&mut self, page: Page, app: &App) {
+        self.show_page(page, &app.config, &app.snap);
+        if page == Page::IconManager {
+            self.lp_apps.rebuild_groups(app);
+        }
     }
 
     fn show_page(&mut self, page: Page, cfg: &Config, snap: &crate::monitor::MonitorState) {
@@ -1852,12 +1860,10 @@ impl Dlg {
                 let _ = DestroyWindow(self.hwnd);
             },
             Hit::Nav(p) => {
-                self.show_page(p, &app.config, &app.snap);
+                self.navigate(p, app);
                 if p == Page::Topbar {
                     app.refresh_tray();
                     self.tray_scroll = self.tray_scroll.min(tray_source(app).len().saturating_sub(TRAY_VISIBLE));
-                } else if p == Page::IconManager {
-                    self.lp_apps.rebuild_groups(app);
                 }
             }
             Hit::LpApps(ah) => {
@@ -3731,13 +3737,27 @@ mod tests {
         }
     }
 
+    // 使用实际导航字体测量完整页名，侧栏需扣除两侧留白和图标区域。
+    #[test]
+    fn launchpad_icon_manager_title_fits_sidebar() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut dlg = Dlg::new(std::ptr::null_mut(), scale, &Config::default());
+            dlg.rebuild_fonts();
+            assert!(dlg.target.ensure(1, 1));
+            let (width, _) = measure_text(dlg.dc(), Page::IconManager.title(), dlg.font_nav);
+            let available = dlg.px(196.0) - 2 * dlg.px(10.0) - dlg.px(40.0) - dlg.px(8.0);
+            dlg.dispose();
+            assert!(width > 0 && width <= available, "scale={scale}, width={width}, available={available}");
+        }
+    }
+
     #[test]
     fn nav_tabs_use_expected_labels() {
         assert_eq!(Page::General.title(), "通用");
         assert_eq!(Page::Dock.title(), "底部Dock栏");
         assert_eq!(Page::Topbar.title(), "顶部菜单栏");
         assert_eq!(Page::Launchpad.title(), "启动台");
-        assert_eq!(Page::IconManager.title(), "图标管理");
+        assert_eq!(Page::IconManager.title(), "启动台图标管理");
         assert!(NAV.windows(2).any(|pair| pair[0].0 == Page::Launchpad && pair[1].0 == Page::IconManager));
         assert_eq!(Page::Gestures.title(), "鼠标手势");
         assert_eq!(Page::Appearance.title(), "外观");

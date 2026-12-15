@@ -930,7 +930,7 @@ impl Launchpad {
         }
     }
 
-    /// 请求宿主 App 打开设置窗口并切到启动台页。
+    /// 请求宿主 App 打开设置窗口并切到启动台图标管理页。
     fn open_settings(&self) {
         if !self.main_hwnd.is_invalid() {
             unsafe {
@@ -2183,7 +2183,7 @@ impl Launchpad {
             let name = entry.name.clone();
             self.hide();
             self.show_error(&format!(
-                "找不到「{name}」的目标文件，可能已被卸载。\n可以在设置「图标管理 → 检测过期图标」中清理。"
+                "找不到「{name}」的目标文件，可能已被卸载。\n可在设置的「启动台图标管理」中取消勾选该应用。"
             ));
             return;
         }
