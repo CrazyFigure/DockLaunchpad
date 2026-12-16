@@ -506,6 +506,26 @@ impl IconCache {
         self.sprite_bytes = 0;
     }
 
+    /// 裁剪从队首淘汰。预取的邻页通常最后入队，不能让它挤掉下次呼出的当前页。
+    fn prioritize_page(&mut self, page: &[ViewItem]) {
+        let mut priority = HashMap::new();
+        for item in page {
+            match &item.kind {
+                ViewItemKind::App => {
+                    priority.insert(item.key.as_str(), 2);
+                }
+                ViewItemKind::Folder { preview_keys } => {
+                    for key in preview_keys {
+                        priority.entry(key.as_str()).or_insert(1);
+                    }
+                }
+            }
+        }
+        let rank = |key: &String| priority.get(key.as_str()).copied().unwrap_or(0);
+        self.order.make_contiguous().sort_by_key(rank);
+        self.sprite_order.make_contiguous().sort_by_key(|(key, _, _)| rank(key));
+    }
+
     /// 隐藏后保留约一页常用图标缓存，兼顾空闲低内存占用与再次呼出瞬时响应。
     pub fn trim_icons_to(&mut self, budget: usize) {
         while self.bytes > budget {
@@ -713,7 +733,7 @@ pub struct Renderer {
     // 在窗口显示和系统主题变化时更新，避免动画每帧读取注册表。
     pub(super) dark_theme: bool,
     target: DibTarget,
-    /// 半分辨率预放大背景缓存（仅在可见时分配，隐藏即释放，消除每帧 HALFTONE 耗时）
+    /// 半分辨率预放大背景缓存（手势预热或可见时分配，取消超时或隐藏即释放，消除每帧 HALFTONE 耗时）
     bg_half: DibTarget,
     bg_sig: (u64, i32, i32, bool),
     /// 柔光阴影字形测量与卷积临时缓冲（隐藏后立即释放）
@@ -788,7 +808,7 @@ impl Renderer {
         true
     }
 
-    fn ensure_bg_half(&mut self, w: i32, h: i32, use_wallpaper: bool) {
+    pub(super) fn ensure_bg_half(&mut self, w: i32, h: i32, use_wallpaper: bool) {
         let hw = (w / 2).max(1);
         let hh = (h / 2).max(1);
         let sig = (
@@ -826,13 +846,18 @@ impl Renderer {
     }
 
     /// 隐藏窗口后释放屏幕尺寸 DIB 与半分辨率背景，仅保留轻量一页图标与精灵缓存以消除二次呼出卡顿。
-    pub fn release_target(&mut self) {
+    pub fn release_target(&mut self, page: &[ViewItem]) {
         self.target.release();
-        self.bg_half.release();
+        self.release_background();
         self.text_shadow.release();
-        self.bg_sig = (0, 0, 0, false);
+        self.icons.prioritize_page(page);
         self.icons.trim_icons_to(6 * 1024 * 1024);
         self.icons.trim_sprites_to(3 * 1024 * 1024);
+    }
+
+    pub(super) fn release_background(&mut self) {
+        self.bg_half.release();
+        self.bg_sig = (0, 0, 0, false);
     }
 
     pub fn add_icon(&mut self, key: &str, pixels: &[u8], w: u32, h: u32) {
@@ -1912,6 +1937,21 @@ mod tests {
     }
 
     #[test]
+    fn gesture_background_is_reused_resized_and_released() {
+        let mut renderer = super::Renderer::new().unwrap();
+        renderer.ensure_bg_half(800, 600, false);
+        let ptr = renderer.bg_half.ptr;
+        assert!(!ptr.is_null());
+        renderer.ensure_bg_half(800, 600, false);
+        assert_eq!(renderer.bg_half.ptr, ptr);
+        renderer.ensure_bg_half(1200, 800, false);
+        assert_eq!((renderer.bg_half.w, renderer.bg_half.h), (600, 400));
+        renderer.release_background();
+        assert!(renderer.bg_half.mem_dc.is_none());
+        assert!(renderer.target.mem_dc.is_none());
+    }
+
+    #[test]
     fn icon_cache_trim_icons_respects_budget() {
         let mut cache = super::IconCache::new();
         let px = crate::ui::IconPixels {
@@ -1922,7 +1962,16 @@ mod tests {
         for i in 0..8 {
             cache.insert(format!("k{i}"), px.clone());
         }
+        // 后六个图标模拟预取的邻页，当前应用与文件夹预览应优先保留。
+        cache.prioritize_page(&[
+            super::ViewItem { key: "k0".into(), ..Default::default() },
+            super::ViewItem {
+                kind: super::ViewItemKind::Folder { preview_keys: vec!["k1".into()] },
+                ..Default::default()
+            },
+        ]);
         cache.trim_icons_to(300 * 1024);
+        assert!(cache.contains("k0") && cache.contains("k1"));
         let kept = (0..8).filter(|i| cache.contains(&format!("k{i}"))).count();
         assert_eq!(kept, 2);
     }

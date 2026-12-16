@@ -1194,6 +1194,25 @@ mod tests {
     }
 
     #[test]
+    fn remote_launchpad_gesture_does_not_require_a_preview_before_release() {
+        // 远控可能合并移动事件，只送达拐点和松手坐标。预热不能成为打开条件。
+        for preview in [false, true] {
+            let mut st = State::default();
+            let end = pt(692, 500);
+            st.on_rbutton_down(pt(500, 500), LLMHF_INJECTED, 1000, || 2.0);
+            let turn = st.on_mouse_move(pt(596, 320), 70).unwrap();
+            assert_ne!(turn.gesture, Some(Gesture::UpDown));
+            if preview {
+                assert_eq!(st.on_mouse_move(end, 70).unwrap().gesture, Some(Gesture::UpDown));
+            }
+            assert_eq!(
+                st.on_rbutton_up(end, 70, 1080),
+                ReleaseOutcome::Recognized { gesture: Gesture::UpDown, hide_hud: true }
+            );
+        }
+    }
+
+    #[test]
     fn remote_injected_gestures_and_clicks_work() {
         let mut st = State::default();
 

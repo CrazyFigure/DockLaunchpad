@@ -78,9 +78,18 @@ const TIMER_TOOLTIP: usize = 3;
 const TIMER_AUTO_SCAN: usize = 4;
 const TIMER_DRAG_EDGE: usize = 6;
 const TIMER_LAUNCH_HIDE: usize = 7;
+const TIMER_GESTURE_BACKGROUND: usize = 8;
 const SHOW_SCAN_THROTTLE_SECS: u64 = 5;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const FADE_DURATION_MS: f32 = 135.0;
+const FADE_DURATION_MS: f32 = 88.0;
+
+/// 首帧至少前进一个动画节拍，耗时较长时直接追上实际进度。
+fn opening_alpha(elapsed: Duration) -> u8 {
+    let ms = (elapsed.as_secs_f32() * 1000.0).max(12.0);
+    let remaining = (1.0 - ms / FADE_DURATION_MS).max(0.0);
+    ((1.0 - remaining * remaining * remaining) * 255.0).round() as u8
+}
+
 /// 水平拖页脱手速度计算的滑动样本窗口（毫秒）。
 const DRAG_VELOCITY_WINDOW_MS: u64 = 70;
 /// 水平拖页松手前静止超过该时长（毫秒）时速度归零，避免慢拖后误翻页。
@@ -744,7 +753,6 @@ pub struct Launchpad {
     // 全屏定位期间会同步收到尺寸和 DPI 通知，定位结束后统一更新布局。
     positioning_fullscreen: bool,
     launching_hide: bool,
-    pub fading: bool,
     pub alpha: u8,
     pub modal: u32,
     pub in_menu: bool,
@@ -849,7 +857,6 @@ impl Launchpad {
             visible: false,
             positioning_fullscreen: false,
             launching_hide: false,
-            fading: false,
             alpha: 255,
             modal: 0,
             in_menu: false,
@@ -1758,7 +1765,7 @@ impl Launchpad {
 
     /// 仅在淡入或滑页动画进行期间申请 1ms 系统时钟精度，空闲时立即归还以保持零功耗。
     fn sync_hi_res_timer(&mut self) {
-        let need = self.visible && (self.fading || self.slide_anim);
+        let need = self.visible && (self.fade_start.is_some() || self.slide_anim);
         if need != self.hi_res_timer {
             self.hi_res_timer = need;
             unsafe {
@@ -1800,11 +1807,45 @@ impl Launchpad {
         result.is_ok()
     }
 
+    /// 轨迹已匹配时只准备半分辨率背景。即使改画其他手势或丢失松手消息，也会自动释放。
+    fn prepare_gesture_background(&mut self, cursor: POINT) {
+        if self.visible || self.exiting || self.launching_hide {
+            return;
+        }
+        unsafe {
+            let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let Some(bounds) = Self::monitor_bounds(mon) else { return };
+            if SetTimer(self.hwnd, TIMER_GESTURE_BACKGROUND, 1000, None) != 0 {
+                self.renderer.ensure_bg_half(
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    self.settings.use_wallpaper_blur,
+                );
+            }
+        }
+    }
+
+    fn advance_fade(&mut self) {
+        let alpha = self.fade_start.map(|start| opening_alpha(start.elapsed())).unwrap_or(255);
+        unsafe {
+            if self.alpha != alpha {
+                self.alpha = alpha;
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
+            if alpha == 255 {
+                let _ = KillTimer(self.hwnd, TIMER_FADE);
+                self.fade_start = None;
+                self.sync_hi_res_timer();
+            }
+        }
+    }
+
     /// 每次呼出按光标所在屏幕定位，在显示首帧前同步客户区、DPI 和渲染尺寸。
     pub fn show(&mut self) {
         if self.exiting {
             return;
         }
+        let opening = Instant::now();
         launch::bump_launch_seq();
         self.in_menu = false;
         unsafe {
@@ -1827,6 +1868,7 @@ impl Launchpad {
                 let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
                 self.launching_hide = false;
             }
+            let _ = KillTimer(self.hwnd, TIMER_GESTURE_BACKGROUND);
             self.set_click_through(false);
             self.renderer.ensure_target(
                 self.hwnd,
@@ -1843,7 +1885,6 @@ impl Launchpad {
             }
             launch::set_app_visible(true);
             self.alpha = 0;
-            self.fading = false;
             self.fade_start = None;
             self.slide_x = 0.0;
             self.slide_vx = 0.0;
@@ -1880,12 +1921,21 @@ impl Launchpad {
             self.invalidate();
             let _ = UpdateWindow(self.hwnd);
 
-            self.fading = true;
-            self.fade_start = Some(Instant::now());
-            self.sync_hi_res_timer();
-            let _ = SetTimer(self.hwnd, TIMER_FADE, 8, None);
+            // 首帧绘制和抢焦点都可能跨越多个刷新周期，不能等低优先级 WM_TIMER 才显示。
+            self.fade_start = Some(opening);
+            self.advance_fade();
+            if self.fade_start.is_some() {
+                self.sync_hi_res_timer();
+                if SetTimer(self.hwnd, TIMER_FADE, 10, None) == 0 {
+                    self.fade_start = None;
+                    self.advance_fade();
+                }
+            }
 
             self.force_foreground();
+            if self.fade_start.is_some() {
+                self.advance_fade();
+            }
             // 抢焦点后再确认一次 HWND_TOPMOST，压住系统任务栏层级
             let _ = SetWindowPos(
                 self.hwnd,
@@ -1992,7 +2042,6 @@ impl Launchpad {
                 let _ = ReleaseCapture();
             }
         }
-        self.fading = false;
         self.fade_start = None;
         self.alpha = 255;
         self.context_menu = None;
@@ -2036,7 +2085,7 @@ impl Launchpad {
                 icons.clear();
             }
             self.edit_target.release();
-            self.renderer.release_target();
+            self.renderer.release_target(&self.page_items());
         }
         if was_visible {
             self.notify_visibility(false);
@@ -2836,7 +2885,7 @@ impl Launchpad {
         }
         self.exiting = true;
         self.visible = false;
-        self.fading = false;
+        self.fade_start = None;
         self.slide_anim = false;
         self.sync_hi_res_timer();
         unsafe {
@@ -3040,7 +3089,7 @@ impl Launchpad {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                self.fading = false;
+                self.fade_start = None;
                 self.slide_anim = false;
                 self.sync_hi_res_timer();
                 unsafe {
@@ -3132,30 +3181,13 @@ impl Launchpad {
             }
             WM_TIMER => {
                 match wparam.0 {
-                    TIMER_FADE if self.fading => {
-                        let p = self
-                            .fade_start
-                            .map(|t| (t.elapsed().as_secs_f32() * 1000.0 / FADE_DURATION_MS).clamp(0.0, 1.0))
-                            .unwrap_or(1.0);
-                        let inv = 1.0 - p;
-                        let ease = 1.0 - inv * inv * inv;
-                        self.alpha = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
+                    TIMER_FADE if self.fade_start.is_some() => self.advance_fade(),
+                    TIMER_GESTURE_BACKGROUND => {
                         unsafe {
-                            let _ = SetLayeredWindowAttributes(
-                                self.hwnd,
-                                COLORREF(0),
-                                self.alpha,
-                                LWA_ALPHA,
-                            );
-                            if p >= 1.0 || self.alpha >= 255 {
-                                self.alpha = 255;
-                                self.fading = false;
-                                self.fade_start = None;
-                                let _ = KillTimer(self.hwnd, TIMER_FADE);
-                            }
+                            let _ = KillTimer(self.hwnd, TIMER_GESTURE_BACKGROUND);
                         }
-                        if !self.fading {
-                            self.sync_hi_res_timer();
+                        if !self.visible {
+                            self.renderer.release_background();
                         }
                     }
                     TIMER_SLIDE => {
@@ -3279,6 +3311,9 @@ impl Launchpad {
                 }
                 self.gesture_overlay
                     .update(self.hinst, &snap, &self.gestures, self.visible);
+                if snap.active && snap.gesture == Some(Gesture::UpDown) {
+                    self.prepare_gesture_background(snap.cursor);
+                }
                 LRESULT(0)
             }
             gesture::WM_APP_GESTURE => {
@@ -4143,6 +4178,16 @@ unsafe extern "system" fn edit_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_fade_uses_render_time_and_never_starts_invisible() {
+        let alpha = |ms| opening_alpha(Duration::from_millis(ms));
+        assert!(alpha(0) > 0);
+        assert!(alpha(32) > 180);
+        assert_eq!(alpha(88), 255);
+        assert_eq!(alpha(500), 255);
+        assert!((0..100).all(|ms| alpha(ms) <= alpha(ms + 1)));
+    }
 
     fn dummy_app(id: &str, name: &str) -> AppEntry {
         AppEntry {
