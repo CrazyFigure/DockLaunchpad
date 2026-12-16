@@ -130,6 +130,11 @@ pub(super) unsafe fn select(
     let target = series.select(&entries, active, &recent, next, Instant::now())?;
     if target == DESKTOP {
         if GetForegroundWindow() == fg {
+            // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
+            let frame = super::backdrop::Backdrop::capture(mon.work);
+            if GetForegroundWindow() != fg {
+                return None;
+            }
             show_desktop(&scan, fg);
             // 多个窗口异步收起时，系统可能短暂激活中间窗口。以收起完成为连滑计时起点，
             // 不将交接期间的系统事件当成手动切换。无响应窗口最多等待 150ms。
@@ -140,6 +145,9 @@ pub(super) unsafe fn select(
                 })
             {
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Some(frame) = frame {
+                frame.reveal_desktop(next);
             }
             series.last = Some((DESKTOP, Instant::now()));
         }

@@ -1,4 +1,5 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
+mod backdrop;
 mod spaces;
 
 use crate::{monitor, win32};
@@ -200,17 +201,33 @@ fn switch(
         {
             return;
         }
-        // 最小化窗口没有可靠的实时画面，交给系统按原始大小还原，再复核焦点。
-        let overlay = if IsIconic(target).as_bool() {
+        // 在首帧下还原目标，等实际尺寸可用再挂接实时缩略图，避免先闪出真实窗口。
+        let restoring = IsIconic(target).as_bool();
+        let backdrop = if restoring {
+            let frame = backdrop::Backdrop::capture(mon.work);
+            if GetForegroundWindow() != fg {
+                return;
+            }
             if crate::dock::items::activate_window(target, false) {
                 let deadline = Instant::now() + Duration::from_millis(300);
                 while IsIconic(target).as_bool() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            None
+            frame
         } else {
-            Slide::new(active, target).and_then(|slide| slide.play(next, fg).then_some(slide))
+            None
+        };
+        // 还原可能异步取得焦点，仅允许原前台与目标窗口之间的正常交接。
+        if IsIconic(target).as_bool() || !on_screen(target, screen) {
+            return;
+        }
+        let overlay = if !restoring || backdrop.is_some() {
+            Slide::new(active, target).and_then(|slide| {
+                slide.play(next, fg, restoring.then_some(target)).then_some(slide)
+            })
+        } else {
+            None
         };
         if GetForegroundWindow() == fg
             && IsWindowVisible(target).as_bool()
@@ -318,18 +335,17 @@ impl Drop for Layer {
     }
 }
 
-impl Slide {
-    /// 两个窗口均铺满工作区时同步推走旧画面。浮动窗口仅滑入目标，保留原有桌面背景。
-    unsafe fn new(old: HWND, target: HWND) -> Option<Self> {
-        let area = win32::monitor_of_window(target)?.work;
+impl Host {
+    /// 两类过渡层都限制在当前屏工作区，且不参与焦点切换。
+    unsafe fn new(area: RECT, style: WINDOW_EX_STYLE) -> Option<Self> {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
-        let host = Host(
+        Some(Self(
             CreateWindowExW(
                 WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOPMOST
-                    | WS_EX_NOREDIRECTIONBITMAP
+                    | style
                     | WS_EX_TRANSPARENT,
                 w!("STATIC"),
                 w!(""),
@@ -344,7 +360,16 @@ impl Slide {
                 None,
             )
             .ok()?,
-        );
+        ))
+    }
+}
+
+impl Slide {
+    /// 两个窗口均铺满工作区时同步推走旧画面。浮动窗口仅滑入目标，保留原有桌面背景。
+    unsafe fn new(old: HWND, target: HWND) -> Option<Self> {
+        let area = win32::monitor_of_window(target)?.work;
+        let width = area.right - area.left;
+        let host = Host::new(area, WS_EX_NOREDIRECTIONBITMAP)?;
         let covers = |r: RECT| {
             r.left <= area.left
                 && r.right >= area.right
@@ -368,23 +393,21 @@ impl Slide {
         })
     }
 
-    /// 以合成器刷新为节拍，按实际经过时间缓出，低刷新率也不会延长动画。
-    unsafe fn play(&self, next: bool, fg: HWND) -> bool {
-        let start = Instant::now();
-        let duration = Duration::from_millis(220);
-        let travel = if next { self.width } else { -self.width };
+    /// 在首帧定位完成后再显示，避免目标在原位闪现。
+    unsafe fn play(&self, next: bool, fg: HWND, restoring: Option<HWND>) -> bool {
         let mut first = true;
-        loop {
-            if GetForegroundWindow() != fg {
+        animate(self.width, next, |incoming, outgoing| {
+            let current = GetForegroundWindow();
+            if current != fg
+                && !restoring.is_some_and(|h| crate::dock::items::window_is_active(h, current))
+            {
                 return false;
             }
-            let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-            let offset = (travel as f32 * (1.0 - t).powi(3)).round() as i32;
-            if !self.incoming.translate(offset)
+            if !self.incoming.translate(incoming)
                 || self
                     .outgoing
                     .as_ref()
-                    .is_some_and(|layer| !layer.translate(offset - travel))
+                    .is_some_and(|layer| !layer.translate(outgoing))
             {
                 return false;
             }
@@ -392,12 +415,31 @@ impl Slide {
                 let _ = ShowWindow(self.host.0, SW_SHOWNOACTIVATE);
                 first = false;
             }
-            if DwmFlush().is_err() {
-                return false;
-            }
-            if t >= 1.0 {
-                return true;
-            }
+            true
+        })
+    }
+}
+
+/// 各条横滑路径使用同一节拍。首帧提交后才开始计时，避免建窗耗时吃掉前半段位移。
+unsafe fn animate(width: i32, next: bool, mut frame: impl FnMut(i32, i32) -> bool) -> bool {
+    let travel = if next { width } else { -width };
+    if !frame(travel, 0) {
+        return false;
+    }
+    let start = Instant::now();
+    let duration = Duration::from_millis(220);
+    loop {
+        if DwmFlush().is_err() {
+            return false;
+        }
+        let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
+        // 平滑加速再减速，避免三次缓出在前几帧突进大半屏。
+        let offset = (travel as f32 * (1.0 - t * t * (3.0 - 2.0 * t))).round() as i32;
+        if !frame(offset, offset - travel) {
+            return false;
+        }
+        if t >= 1.0 {
+            return DwmFlush().is_ok();
         }
     }
 }
@@ -575,12 +617,41 @@ mod tests {
             }
             let clipped = [pixel(-50), pixel(50)];
             let host = slide.host.0;
-            let play = slide.play(false, GetForegroundWindow());
+            let play = slide.play(false, GetForegroundWindow(), None);
             let after = [pixel(50), pixel(250)];
             drop(slide);
             // 触控板和右键横滑均由后台线程置前，测试同样走正式的焦点交接和重试路径。
             activate_visible(white, GetForegroundWindow(), true);
             let activated = GetForegroundWindow() == white;
+            // 先固定白窗，再收起真实窗口。两次反向横滑都应有可见的中间帧。
+            for (dx, sample) in [(200, 250), (-100, -50)] {
+                let frame = backdrop::Backdrop::capture(area).unwrap();
+                let _ = ShowWindow(white, SW_SHOWMINNOACTIVE);
+                for _ in 0..4 {
+                    DwmFlush().unwrap();
+                }
+                assert_eq!(pixel(50), 0xffffff);
+                frame.present(dx).unwrap();
+                for _ in 0..3 {
+                    DwmFlush().unwrap();
+                }
+                assert_eq!(pixel(sample), 0xffffff);
+                assert_eq!(pixel(50), before[0]);
+                drop(frame);
+
+                // 从最小化还原时，原前台交给目标也不能打断滑入。
+                let fg = GetForegroundWindow();
+                let cover = backdrop::Backdrop::capture(area).unwrap();
+                let _ = ShowWindow(white, SW_RESTORE);
+                // 测试窗与动画同线程，没有独立消息循环处理还原后的重绘。
+                let _ = UpdateWindow(white);
+                let restored = Slide::new(HWND::default(), white).unwrap();
+                assert!(restored.play(dx < 0, fg, Some(white)));
+                assert_eq!(pixel(50), 0xffffff);
+                drop(restored);
+                drop(cover);
+                DwmFlush().unwrap();
+            }
             let _ = DestroyWindow(white);
             let _ = DestroyWindow(black);
             let _ = SetForegroundWindow(prev);
