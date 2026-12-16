@@ -22,7 +22,6 @@ use crate::taskbar::{RecoveryRecord, WM_APP_TASKBAR_RESHOW};
 /// EVENT_SYNCHRONIZE（0x00100000）：等待事件 signaling 的访问权。
 const EVENT_SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
 
-pub const HEARTBEAT_INTERVAL_MS: u64 = 2000;
 pub const HEARTBEAT_TIMEOUT_MS: u32 = 10_000;
 const HOTKEY_ID: i32 = 7101;
 
@@ -33,9 +32,6 @@ pub fn heartbeat_event_name(pid: u32) -> String {
 pub struct Heartbeat {
     event: HANDLE,
 }
-
-// SAFETY: 事件句柄仅由心跳线程 SetEvent，可安全跨线程移动。
-unsafe impl Send for Heartbeat {}
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
@@ -48,7 +44,7 @@ impl Drop for Heartbeat {
 }
 
 impl Heartbeat {
-    /// 主进程创建心跳事件并定期 SetEvent。
+    /// UI 线程持有命名事件，仅在处理消息时发送心跳。
     pub fn create(pid: u32) -> Option<Self> {
         let name = crate::win32::wide(heartbeat_event_name(pid));
         unsafe {
@@ -61,16 +57,6 @@ impl Heartbeat {
         unsafe {
             let _ = windows::Win32::System::Threading::SetEvent(self.event);
         }
-    }
-
-    pub fn spawn_thread(self) {
-        std::thread::Builder::new()
-            .name("heartbeat".into())
-            .spawn(move || loop {
-                self.signal();
-                std::thread::sleep(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
-            })
-            .ok();
     }
 }
 

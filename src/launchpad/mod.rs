@@ -3271,6 +3271,12 @@ impl Launchpad {
             }
             gesture::WM_APP_GESTURE_HUD => {
                 let snap = gesture::take_trail_snapshot();
+                // 轨迹快照会合并，松手确认/取消以独立消息为准。
+                if wparam.0 != 0 && snap.active {
+                    gesture::preview(&snap, &self.gestures);
+                } else if wparam.0 == 0 && lparam.0 == 0 {
+                    gesture::switcher::cancel(gesture::switcher::Source::Mouse);
+                }
                 self.gesture_overlay
                     .update(self.hinst, &snap, &self.gestures, self.visible);
                 LRESULT(0)

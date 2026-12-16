@@ -128,6 +128,44 @@ fn draw_entry_icon(
     letter_badge(surface, scratch, font, cx, cy, size, label, dark, scale.max(0.8));
 }
 
+/// 波浪改变的是两端圆角的位置。中央直边的法线、投影和屏幕背景采样可跨帧复用。
+pub(super) struct GlassBand {
+    rect: RECT,
+    colors: (bool, crate::topbar::color_sync::Rgb, crate::topbar::color_sync::Rgb),
+    pixels: Vec<u32>,
+}
+
+impl GlassBand {
+    /// 只保留未绘制图标的窄条。超宽屏单个 Dock 最多临时使用 1.5 MiB。
+    fn region(base: RECT, cap: RECT, scale: f32, w: i32, h: i32) -> Option<RECT> {
+        let margin = (cap.bottom - cap.top) / 2 + (4.0 * scale).ceil() as i32;
+        let top = (cap.top - (5.0 * scale).ceil() as i32).max(0);
+        let bottom = (cap.bottom + (15.0 * scale).ceil() as i32).min(h);
+        let limit = 384 * 1024 / (bottom - top).max(1);
+        let left = (base.left + margin).max((w - limit + 1) / 2).max(0);
+        let right = (base.right - margin).min(left + limit).min(w);
+        (right > left && bottom > top && left >= cap.left + margin && right <= cap.right - margin)
+            .then_some(RECT { left, top, right, bottom })
+    }
+
+    /// region 已裁到可见区域内，DIB 实际行跨度可能比当前窗口宽。
+    fn copy(&mut self, sf: &mut Surface, save: bool) {
+        let r = self.rect;
+        let width = (r.right - r.left) as usize;
+        let surface = unsafe { std::slice::from_raw_parts_mut(sf.ptr, sf.w * sf.h) };
+        for (y, row) in (r.top..r.bottom).zip(self.pixels.chunks_exact_mut(width)) {
+            let offset = y as usize * sf.w + r.left as usize;
+            let dst = &mut surface[offset..offset + width];
+            if save {
+                row.copy_from_slice(dst);
+            } else {
+                dst.copy_from_slice(row);
+            }
+        }
+    }
+}
+
+
 /// 绘制完整 Dock 帧到 DIB 并提交到分层窗口。
 pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
     let (w, h) = dock.win_size;
@@ -145,41 +183,59 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         dock.window_visible = false;
         return;
     }
-    // 显隐滑动：show_t 0→1 自下而上浮出
-    let slide = (1.0 - fade) * (dock.layout.capsule_h + dock.monitor_offset_px() as f32 + 10.0);
-    let alpha = fade.min(1.0);
+    if std::mem::take(&mut dock.slide_only) && !dock.dirty {
+        present(dock, dc);
+        return;
+    }
 
     let Some(mut sf) = dock.target.surface() else { return };
     sf.clear_rect_transparent(w, h);
     let cap = dock.capsule_rect();
-    let cap_f = RECT {
-        left: cap.left,
-        top: (cap.top as f32 + slide).round() as i32,
-        right: cap.right,
-        bottom: (cap.bottom as f32 + slide).round() as i32,
-    };
+    let cap_f = cap;
 
     // macOS 原生质感圆角托盘：纯净浅乳白/深炭灰柔和半透明层 + 细腻玻璃内光边 + 轻柔双层环境底阴影
     let rad = dock.corner_radius();
     let s_dpi = dock.dpi_scale();
     let is_liquid_glass = ctx.appearance.dock_material == "liquid_glass";
-    // 液态玻璃模式由 SourceConstantAlpha 统一淡入淡出；经典模式沿用像素 alpha 混合
-    let fg_alpha = if is_liquid_glass { 1.0 } else { alpha };
+    // 始终按完整不透明度绘制，整窗显隐交由分层窗口一次合成。
+    let alpha = 1.0;
+    let fg_alpha = 1.0;
 
     if is_liquid_glass {
         let top_col = (top_rgb.r as f32 / 255.0, top_rgb.g as f32 / 255.0, top_rgb.b as f32 / 255.0, 1.0);
         let bot_col = (bot_rgb.r as f32 / 255.0, bot_rgb.g as f32 / 255.0, bot_rgb.b as f32 / 255.0, 1.0);
-        sf.fill_liquid_glass_capsule(
-            &cap_f,
-            rad,
-            s_dpi,
-            dark,
-            ctx.appearance.opacity,
-            (dock.win_rect.left, dock.win_rect.top),
-            dock.glass_strip.as_ref(),
-            top_col,
-            bot_col,
-        );
+        let colors = (dark, top_rgb, bot_rgb);
+        let moving = dock.vels.iter().any(|v| *v != 0.0);
+        let region = if moving && dock.drag.is_none() {
+            GlassBand::region(dock.base_capsule_rect(), cap_f, s_dpi, w, h)
+        } else {
+            None
+        };
+        let draw = |sf: &mut Surface| {
+            sf.fill_liquid_glass_capsule(
+                &cap_f, rad, s_dpi, dark, ctx.appearance.opacity,
+                (dock.win_rect.left, dock.win_rect.top), dock.glass_strip.as_ref(), top_col, bot_col,
+            );
+        };
+        if let Some(band) = dock.glass_band.as_mut().filter(|b| Some(b.rect) == region && b.colors == colors) {
+            band.copy(&mut sf, false);
+            sf.set_clip(Some(RECT { left: 0, top: 0, right: band.rect.left, bottom: h }));
+            draw(&mut sf);
+            sf.set_clip(Some(RECT { left: band.rect.right, top: 0, right: w, bottom: h }));
+            draw(&mut sf);
+            sf.set_clip(None);
+        } else {
+            draw(&mut sf);
+            dock.glass_band = region.map(|rect| {
+                let mut band = GlassBand {
+                    rect,
+                    colors,
+                    pixels: vec![0; ((rect.right - rect.left) * (rect.bottom - rect.top)) as usize],
+                };
+                band.copy(&mut sf, true);
+                band
+            });
+        }
     } else {
         // 底部柔和环境阴影（克制不发黑）
         for (expand_dp, dy_dp, sa_base) in [(4.0f32, 4.5f32, 0.08f32), (1.5f32, 2.0f32, 0.12f32)] {
@@ -214,7 +270,7 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         sf.stroke_rrect(&inner, (rad - 1.0).max(2.0), 1.0, (1.0, 1.0, 1.0, (if dark { 0.16 } else { 0.46 }) * alpha));
     }
 
-    // 分隔线（纤细居中，cap_f 已包含 slide 偏移）
+    // 分隔线（纤细居中）
     for sx in &dock.layout.separators {
         let x = cap.left as f32 + sx + 0.5;
         let y0 = cap_f.top as f32 + dock.capsule_h() * 0.20;
@@ -229,7 +285,7 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         if let Some(t) = d.target.filter(|&t| t < dock.layout.slots.len()) {
             let slot = dock.layout.slots[t];
             let tcx = cap.left as f32 + slot.center_x;
-            let tcy = cap.top as f32 + slot.center_y + slide;
+            let tcy = cap.top as f32 + slot.center_y;
             let half = dock.icon_px() as f32 * 0.46;
             let accent = accent_from_config(ctx.appearance);
             let slot_rc = RECT {
@@ -264,7 +320,7 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         let vis = dock.visual_slot(i);
         let slot = dock.layout.slots[vis.min(dock.layout.slots.len() - 1)];
         let cx = dock.slot_x(i);
-        let mut cy = cap.top as f32 + slot.center_y + slide;
+        let mut cy = cap.top as f32 + slot.center_y;
         // 启动弹跳（平滑抛物线起跳）
         if let Some((bi, prog)) = bounce_state {
             if bi == i {
@@ -331,7 +387,7 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         if dock.drag.is_none() && i < dock.layout.slots.len() {
             let slot = dock.layout.slots[i];
             let cx = cap.left as f32 + slot.center_x;
-            let icon_top = cap.top as f32 + slot.center_y - slot.size * 0.5 + slide;
+            let icon_top = cap.top as f32 + slot.center_y - slot.size * 0.5;
             let (_, label) = dock.entry_key_label(i);
             let label = label.to_string();
             let (tw, th) = measure_text(dc, &label, tooltip_font);
@@ -390,12 +446,21 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         }
     }
 
-    // 提交分层窗口
+    present(dock, dc);
+}
+
+/// 使用平滑起停曲线一起移动图标、玻璃和阴影，裁掉屏幕底部以外的部分，避免越到下方副屏。
+fn present(dock: &mut Dock, dc: HDC) {
+    let (w, h) = dock.win_size;
+    let t = dock.show_t;
+    let alpha = t * t * (3.0 - 2.0 * t);
+    let travel = dock.layout.capsule_h + dock.monitor_offset_px() as f32 + 10.0;
+    let offset = ((1.0 - alpha) * travel).round() as i32;
     let dst = POINT {
         x: dock.win_rect.left,
-        y: dock.win_rect.top,
+        y: dock.win_rect.top + offset,
     };
-    let size = SIZE { cx: w, cy: h };
+    let size = SIZE { cx: w, cy: (h - offset).max(1) };
     let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,

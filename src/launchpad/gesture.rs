@@ -19,7 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::log;
 
-mod switcher;
+pub(crate) mod switcher;
+use switcher::Source;
 
 pub const WM_APP_GESTURE: u32 = WM_APP + 105;
 pub const WM_APP_GESTURE_HUD: u32 = WM_APP + 106;
@@ -100,6 +101,8 @@ pub struct TrailSnapshot {
     pub pts: Vec<POINT>,
     pub cursor: POINT,
     pub gesture: Option<Gesture>,
+    /// 保留初始方向和净行程，回拉时即使轨迹已不再是直线，也能跟手退回。
+    horizontal: Option<(bool, f32)>,
 }
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -122,6 +125,7 @@ static TRAIL_SNAPSHOT: Mutex<TrailSnapshot> = Mutex::new(TrailSnapshot {
     pts: Vec::new(),
     cursor: POINT { x: 0, y: 0 },
     gesture: None,
+    horizontal: None,
 });
 
 enum SenderCmd {
@@ -199,6 +203,7 @@ struct State {
     moved: bool,
     hud_shown: bool,
     dpi_scale: f32,
+    peak_dx: f32,
     start: POINT,
     last: POINT,
     last_trail: POINT,
@@ -235,6 +240,7 @@ impl State {
         self.pts.push(pt);
         self.trail.clear();
         self.trail.push(pt);
+        self.peak_dx = 0.0;
         self.start = pt;
         self.last = pt;
         self.last_trail = pt;
@@ -287,7 +293,16 @@ impl State {
             self.hud_shown = true;
             // 纳入当前光标位置进行实时识别，保证轨迹颜色反馈与立即松手结果一致
             let cur = recognize_pts_with_tip(&self.pts, Some(pt), threshold, self.dpi_scale);
+            let dx = (pt.x - self.start.x) as f32 / self.dpi_scale;
+            if matches!(cur, Some(Gesture::Left | Gesture::Right)) && dx.abs() > self.peak_dx.abs() {
+                self.peak_dx = dx;
+            }
+            // 起步扣除死区，约 240dp 滑满一页；偏离横轴时交还其他手势。
+            let horizontal = (self.peak_dx != 0.0
+                && ((pt.y - self.start.y).abs() as f32) < self.peak_dx.abs() * self.dpi_scale * 0.75)
+                .then_some((self.peak_dx < 0.0, (dx * self.peak_dx.signum() - 28.0) / 212.0));
             Some(TrailSnapshot {
+                horizontal,
                 active: true,
                 pts: self.trail.clone(),
                 cursor: pt,
@@ -325,7 +340,17 @@ impl State {
             if self.trail.last().copied() != Some(pt) {
                 self.trail.push(pt);
             }
-            recognize_pts_with(&self.pts, threshold, self.dpi_scale)
+            let gesture = recognize_pts_with(&self.pts, threshold, self.dpi_scale);
+            let dx = (pt.x - self.start.x) as f32 / self.dpi_scale;
+            // 明确往回拖时，轨迹总长度仍可能达到匹配阈值，以净行程裁决取消。
+            if matches!(gesture, Some(Gesture::Left | Gesture::Right))
+                && dx * self.peak_dx.signum() < self.peak_dx.abs() * 0.72
+                && self.peak_dx != 0.0
+            {
+                None
+            } else {
+                gesture
+            }
         } else {
             None
         };
@@ -351,6 +376,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     moved: false,
     hud_shown: false,
     dpi_scale: 1.0,
+    peak_dx: 0.0,
     start: POINT { x: 0, y: 0 },
     last: POINT { x: 0, y: 0 },
     last_trail: POINT { x: 0, y: 0 },
@@ -504,6 +530,7 @@ pub fn start(main_hwnd: HWND) -> Option<GestureHandle> {
 }
 
 fn reset_state() {
+    switcher::cancel(Source::Mouse);
     if let Ok(mut st) = STATE.lock() {
         st.tracking = false;
         st.moved = false;
@@ -859,11 +886,22 @@ fn replay_click() {
     }
 }
 
+/// 复用合并后的轨迹通知，避免在低级鼠标钩子里枚举窗口或等待合成器。
+pub(super) fn preview(snap: &TrailSnapshot, cfg: &crate::config::GesturesCfg) {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    if let (Some((left, progress)), Some(&start)) = (snap.horizontal, snap.pts.first()) {
+        let screen = unsafe { MonitorFromPoint(start, MONITOR_DEFAULTTONULL) };
+        switcher::drag(Source::Mouse, screen.0 as isize, left, cfg, progress);
+    } else {
+        switcher::cancel(Source::Mouse);
+    }
+}
+
 /// 异步执行手势对应的动作，避免阻塞主界面消息循环与手势钩子。
 pub fn perform_async(g: Gesture, cfg: &crate::config::GesturesCfg, screen: isize) {
     // 横滑交给独立动画线程，并随手势传递当时的模式，避免设置变更影响已排队的动作。
     if matches!(g, Gesture::Left | Gesture::Right) {
-        switcher::request(screen, (g == Gesture::Left) ^ cfg.swap_lr, cfg.window_spaces);
+        switcher::release(Source::Mouse, screen, g == Gesture::Left, cfg);
     } else {
         let _ = sender_tx().send(SenderCmd::Perform(g, cfg.swap_lr));
     }
@@ -921,7 +959,7 @@ fn compact_points(pts: &mut Vec<POINT>) {
 }
 
 /// 清空实时轨迹浮窗快照并通知主线程隐藏浮窗。
-fn clear_hud_snapshot(main: HWND) {
+fn clear_hud_snapshot(main: HWND, commit: bool) {
     if let Ok(mut snap) = TRAIL_SNAPSHOT.lock() {
         snap.active = false;
         snap.pts.clear();
@@ -929,7 +967,7 @@ fn clear_hud_snapshot(main: HWND) {
     }
     TRAIL_DIRTY.store(true, Ordering::Release);
     unsafe {
-        let _ = PostMessageW(main, WM_APP_GESTURE_HUD, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(main, WM_APP_GESTURE_HUD, WPARAM(0), LPARAM(commit as isize));
     }
 }
 
@@ -956,7 +994,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             if crate::remote::passthrough(mi.pt) {
                 let stale = STATE.lock().is_ok_and(|mut st| st.begin_passthrough());
                 if stale {
-                    clear_hud_snapshot(main);
+                    clear_hud_snapshot(main, false);
                 }
                 return CallNextHookEx(None, code, wparam, lparam);
             }
@@ -971,7 +1009,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 return CallNextHookEx(None, code, wparam, lparam);
             };
             if had_stale_hud {
-                clear_hud_snapshot(main);
+                clear_hud_snapshot(main, false);
             }
             LRESULT(1)
         }
@@ -1006,7 +1044,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 ReleaseOutcome::Passthrough => CallNextHookEx(None, code, wparam, lparam),
                 ReleaseOutcome::Recognized { gesture, hide_hud } => {
                     if hide_hud {
-                        clear_hud_snapshot(main);
+                        clear_hud_snapshot(main, matches!(gesture, Gesture::Left | Gesture::Right));
                     }
                     use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
                     let screen = MonitorFromPoint(start, MONITOR_DEFAULTTONULL);
@@ -1015,14 +1053,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 ReleaseOutcome::Cancelled { hide_hud } => {
                     if hide_hud {
-                        clear_hud_snapshot(main);
+                        clear_hud_snapshot(main, false);
                     }
                     // 已滑动但未匹配手势：直接吞掉右键松开且不回放右键单击
                     LRESULT(1)
                 }
                 ReleaseOutcome::ReplayClick { hide_hud } => {
                     if hide_hud {
-                        clear_hud_snapshot(main);
+                        clear_hud_snapshot(main, false);
                     }
                     // 通过独立发送线程回放右键，避免钩子回调内阻塞于 SendInput
                     let _ = sender_tx().send(SenderCmd::ReplayRightClick);
@@ -1300,6 +1338,24 @@ mod tests {
             ReleaseOutcome::ReplayClick { hide_hud: false }
         );
         assert_eq!(st.last_replay_tick, 4065);
+    }
+
+    #[test]
+    fn horizontal_preview_follows_reversal_and_cancels_on_release() {
+        for sign in [-1, 1] {
+            let mut st = State::default();
+            st.on_rbutton_down(pt(500, 500), 0, 1000, || 1.0);
+            let motion = |st: &mut State, dx| {
+                st.on_mouse_move(pt(500 + sign * dx, 500), 70).unwrap().horizontal.unwrap()
+            };
+            let (left, p) = motion(&mut st, 140);
+            assert_eq!(left, sign < 0);
+            assert!((0.5..0.55).contains(&p));
+            let (_, q) = motion(&mut st, 70);
+            assert!(q < p && q > 0.);
+            assert_eq!(st.on_rbutton_up(pt(500 + sign * 70, 500), 70, 1100),
+                ReleaseOutcome::Cancelled { hide_hud: true });
+        }
     }
 
     #[test]

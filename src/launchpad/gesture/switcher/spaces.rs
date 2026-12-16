@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// 空句柄仅表示逻辑桌面，不传给窗口激活或最小化接口。
 const DESKTOP: HWND = HWND(std::ptr::null_mut());
 
-struct Scan {
+pub(super) struct Scan {
     mon: MonitorInfo,
     windows: Vec<(HWND, bool)>,
 }
@@ -114,13 +114,13 @@ unsafe fn show_desktop(scan: &Scan, fg: HWND) {
     }
 }
 
-/// 桌面在本模块直接处理，普通切换返回源和目标窗口，复用原有 DWM 动画和焦点交接。
+/// 选择阶段只读取窗口状态，保留桌面候选，松手确认后才允许收起窗口。
 pub(super) unsafe fn select(
     series: &mut SwipeSeries,
     mon: MonitorInfo,
     fg: HWND,
     next: bool,
-) -> Option<(HWND, HWND)> {
+) -> Option<(HWND, HWND, Option<Scan>)> {
     let mut scan = Scan {
         mon,
         windows: Vec::new(),
@@ -128,32 +128,34 @@ pub(super) unsafe fn select(
     EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)).ok()?;
     let (entries, active, recent) = candidates(&scan, GetAncestor(fg, GA_ROOTOWNER));
     let target = series.select(&entries, active, &recent, next, Instant::now())?;
-    if target == DESKTOP {
-        if GetForegroundWindow() == fg {
-            // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
-            let frame = super::backdrop::Backdrop::capture(mon.work);
-            if GetForegroundWindow() != fg {
-                return None;
-            }
-            show_desktop(&scan, fg);
-            // 多个窗口异步收起时，系统可能短暂激活中间窗口。以收起完成为连滑计时起点，
-            // 不将交接期间的系统事件当成手动切换。无响应窗口最多等待 150ms。
-            let deadline = Instant::now() + Duration::from_millis(150);
-            while Instant::now() < deadline
-                && scan.windows.iter().any(|&(h, large)| {
-                    large && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
-                })
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if let Some(frame) = frame {
-                frame.reveal_desktop(next);
-            }
-            series.last = Some((DESKTOP, Instant::now()));
+    Some((active, target, (target == DESKTOP).then_some(scan)))
+}
+
+/// 仅提交时执行，回拉取消不会改变桌面或焦点。
+pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
+    let mon = scan.mon;
+    if GetForegroundWindow() == fg {
+        // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
+        let frame = super::backdrop::Backdrop::capture(mon.work);
+        if GetForegroundWindow() != fg {
+            return;
         }
-        return None;
+        show_desktop(&scan, fg);
+        // 多个窗口异步收起时，系统可能短暂激活中间窗口。以收起完成为连滑计时起点，
+        // 不将交接期间的系统事件当成手动切换。无响应窗口最多等待 150ms。
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline
+            && scan
+                .windows
+                .iter()
+                .any(|&(h, large)| large && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(frame) = frame {
+            frame.reveal_desktop(next);
+        }
     }
-    Some((active, target))
 }
 
 #[cfg(test)]

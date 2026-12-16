@@ -1,34 +1,17 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
 mod backdrop;
+mod tracking;
+pub(crate) use tracking::{cancel, drag, release, Source};
 mod spaces;
 
 use crate::{monitor, win32};
 use std::collections::HashMap;
-use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-/// 快速连划只保留一个待执行动作，避免用户停止后仍连续切换。
-pub(super) fn request(screen: isize, next: bool, spaces: bool) {
-    static TX: OnceLock<mpsc::SyncSender<(isize, bool, bool)>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let _ = std::thread::Builder::new()
-            .name("gesture-switch".into())
-            .spawn(move || {
-                let mut orders = HashMap::new();
-                while let Ok((screen, next, spaces)) = rx.recv() {
-                    switch(&mut orders, screen, next, spaces);
-                }
-            });
-        tx
-    });
-    let _ = tx.try_send((screen, next, spaces));
-}
 
 /// 屏幕归属按窗口与屏幕的最大重叠面积判断，最小化窗口使用还原前的位置。
 fn on_screen(hwnd: HWND, screen: isize) -> bool {
@@ -63,7 +46,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
 }
 
 /// 每屏仅在连续横滑期间固定顺序，让反向滑动可以沿原路返回。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SwipeSeries {
     order: Vec<String>,
     last: Option<(HWND, Instant)>,
@@ -166,84 +149,6 @@ unsafe fn select_app(
     Some((active, target))
 }
 
-/// 在动画末帧交接焦点。用户中途切走或目标关闭时，取消此次置前。
-fn switch(
-    orders: &mut HashMap<(isize, bool), SwipeSeries>,
-    screen: isize,
-    next: bool,
-    spaces: bool,
-) {
-    // 热插拔后丢弃已移除屏幕的历史，不将排队中的手势转给主屏。
-    let monitors = win32::all_monitors();
-    let connected = |id| monitors.iter().any(|m| m.hmonitor.0 as isize == id);
-    orders.retain(|(id, mode), _| *mode == spaces && connected(*id));
-    let Some(mon) = monitors.iter().find(|m| m.hmonitor.0 as isize == screen) else {
-        return;
-    };
-    let series = orders.entry((screen, spaces)).or_default();
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() {
-            return;
-        }
-        let owner = GetAncestor(fg, GA_ROOTOWNER);
-        let selection = if spaces {
-            spaces::select(series, *mon, fg, next)
-        } else {
-            select_app(series, screen, owner, next)
-        };
-        let Some((active, target)) = selection else {
-            return;
-        };
-        if (target == owner && !IsIconic(target).as_bool())
-            || GetForegroundWindow() != fg
-            || !on_screen(target, screen)
-        {
-            return;
-        }
-        // 在首帧下还原目标，等实际尺寸可用再挂接实时缩略图，避免先闪出真实窗口。
-        let restoring = IsIconic(target).as_bool();
-        let backdrop = if restoring {
-            let frame = backdrop::Backdrop::capture(mon.work);
-            if GetForegroundWindow() != fg {
-                return;
-            }
-            if crate::dock::items::activate_window(target, false) {
-                let deadline = Instant::now() + Duration::from_millis(300);
-                while IsIconic(target).as_bool() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            frame
-        } else {
-            None
-        };
-        // 还原可能异步取得焦点，仅允许原前台与目标窗口之间的正常交接。
-        if IsIconic(target).as_bool() || !on_screen(target, screen) {
-            return;
-        }
-        let overlay = if !restoring || backdrop.is_some() {
-            Slide::new(active, target).and_then(|slide| {
-                slide.play(next, fg, restoring.then_some(target)).then_some(slide)
-            })
-        } else {
-            None
-        };
-        if GetForegroundWindow() == fg
-            && IsWindowVisible(target).as_bool()
-            && !IsIconic(target).as_bool()
-            && on_screen(target, screen)
-            && if spaces {
-                monitor::is_space_window(target, true)
-            } else {
-                monitor::is_restorable_app_window(target)
-            }
-        {
-            activate_visible(target, fg, overlay.is_some());
-        }
-    }
-}
-
 /// 桌面和独立窗口使用同一套焦点交接规则，避免后台切屏后焦点留在已最小化的旧窗口。
 unsafe fn activate_visible(target: HWND, fg: HWND, wait_frame: bool) {
     crate::dock::items::activate_visible_window(target);
@@ -271,7 +176,7 @@ unsafe fn activate_visible(target: HWND, fg: HWND, wait_frame: bool) {
 
 /// 透明宿主只承载合成器缩略图，坐标限于目标屏工作区，跨屏时不会扫过旁边的屏幕。
 struct Slide {
-    width: i32,
+    floating: bool,
     incoming: Layer,
     outgoing: Option<Layer>,
     // 字段按声明顺序释放，最后销毁宿主。
@@ -283,6 +188,7 @@ struct Host(HWND);
 struct Layer {
     handle: isize,
     rect: RECT,
+    bounds: RECT,
 }
 
 impl Layer {
@@ -292,10 +198,30 @@ impl Layer {
         let mut layer = Self {
             handle: DwmRegisterThumbnail(host, source).ok()?,
             rect: RECT::default(),
+            bounds: RECT {
+                left: 0,
+                top: 0,
+                right: area.right - area.left,
+                bottom: area.bottom - area.top,
+            },
         };
         let size = DwmQueryThumbnailSourceSize(layer.handle).ok()?;
         if size.cx <= 0 || size.cy <= 0 {
             return None;
+        }
+        // 最小化窗口常被系统放在 -32000，预览使用 DWM 保存的最后画面，松手前不还原。
+        if IsIconic(source).as_bool() {
+            let width = area.right - area.left;
+            let height = area.bottom - area.top;
+            let x = (width - size.cx) / 2;
+            let y = (height - size.cy) / 2;
+            layer.rect = RECT {
+                left: x,
+                top: y,
+                right: x + size.cx,
+                bottom: y + size.cy,
+            };
+            return Some(layer);
         }
         let left = r.left - area.left + (r.right - r.left - size.cx) / 2;
         let top = r.top - area.top + (r.bottom - r.top - size.cy) / 2;
@@ -308,22 +234,48 @@ impl Layer {
         Some(layer)
     }
 
-    /// 每帧仅更新合成位置，不在 CPU 上复制屏幕像素。
+    /// 两个应用共用一条分界线。显式裁掉屏外区域和最大化边框，源与目标始终等大，
+    /// 避免合成器把负坐标、跨屏或超大目标当成整窗不可见。
     unsafe fn translate(&self, dx: i32) -> bool {
         let mut dest = self.rect;
-        dest.left += dx;
-        dest.right += dx;
-        DwmUpdateThumbnailProperties(
-            self.handle,
-            &DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-                rcDestination: dest,
-                opacity: 255,
-                fVisible: true.into(),
-                ..Default::default()
-            },
-        )
-        .is_ok()
+        dest.left = (dest.left + dx).max(0);
+        dest.right = (dest.right + dx).min(self.bounds.right);
+        dest.top = dest.top.max(0);
+        dest.bottom = dest.bottom.min(self.bounds.bottom);
+        let mut props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE,
+            ..Default::default()
+        };
+        if dest.left < dest.right && dest.top < dest.bottom {
+            props.dwFlags |= DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY;
+            props.rcDestination = dest;
+            props.rcSource = RECT {
+                left: dest.left - self.rect.left - dx,
+                right: dest.right - self.rect.left - dx,
+                top: dest.top - self.rect.top,
+                bottom: dest.bottom - self.rect.top,
+            };
+            props.opacity = 255;
+            props.fVisible = true.into();
+        }
+        DwmUpdateThumbnailProperties(self.handle, &props).is_ok()
+    }
+
+    /// 浮窗以自身边缘起滑，在半程时两窗贴近屏幕中线，避免小窗口要到末段才入屏。
+    fn shift(&self, left: bool, fraction: f32) -> i32 {
+        let width = self.bounds.right;
+        let edge = if left {
+            self.rect.right.min(width)
+        } else {
+            width - self.rect.left.max(0)
+        };
+        let middle = edge - width / 2;
+        let distance = if fraction < 0.5 {
+            middle as f32 * fraction * 2.0
+        } else {
+            middle as f32 + (edge - middle) as f32 * (fraction * 2.0 - 1.0)
+        };
+        (if left { -distance } else { distance }).round() as i32
     }
 }
 
@@ -342,11 +294,7 @@ impl Host {
         let height = area.bottom - area.top;
         Some(Self(
             CreateWindowExW(
-                WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOPMOST
-                    | style
-                    | WS_EX_TRANSPARENT,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | style | WS_EX_TRANSPARENT,
                 w!("STATIC"),
                 w!(""),
                 WS_POPUP,
@@ -365,77 +313,108 @@ impl Host {
 }
 
 impl Slide {
-    /// 两个窗口均铺满工作区时同步推走旧画面。浮动窗口仅滑入目标，保留原有桌面背景。
+    /// 每个应用各注册一张实时缩略图。浮窗在滑动时淡入深色底，遮住未移动的真实窗口。
     unsafe fn new(old: HWND, target: HWND) -> Option<Self> {
         let area = win32::monitor_of_window(target)?.work;
-        let width = area.right - area.left;
-        let host = Host::new(area, WS_EX_NOREDIRECTIONBITMAP)?;
         let covers = |r: RECT| {
-            r.left <= area.left
-                && r.right >= area.right
-                && r.top <= area.top
-                && r.bottom >= area.bottom
+            r.left <= area.left + 1
+                && r.right >= area.right - 1
+                && r.top <= area.top + 1
+                && r.bottom >= area.bottom - 1
         };
-        let outgoing = if !old.is_invalid()
-            && covers(monitor::visible_window_rect(old))
-            && covers(monitor::visible_window_rect(target))
-        {
-            Layer::new(host.0, old, area)
-        } else {
+        let floating = !old.is_invalid()
+            && !(covers(monitor::visible_window_rect(old))
+                && (IsIconic(target).as_bool() || covers(monitor::visible_window_rect(target))));
+        let host = Host::new(
+            area,
+            if floating {
+                WS_EX_LAYERED
+            } else {
+                WS_EX_NOREDIRECTIONBITMAP
+            },
+        )?;
+        if floating {
+            // STATIC 的 SS_BLACKRECT，无需自行分配屏幕大小的像素缓冲。
+            SetWindowLongPtrW(host.0, GWL_STYLE, (WS_POPUP.0 | 4) as isize);
+        }
+        let outgoing = if old.is_invalid() {
             None
+        } else {
+            Layer::new(host.0, old, area)
         };
         let incoming = Layer::new(host.0, target, area)?;
         Some(Self {
             host,
-            width,
+            floating,
             incoming,
             outgoing,
         })
     }
 
-    /// 在首帧定位完成后再显示，避免目标在原位闪现。
-    unsafe fn play(&self, next: bool, fg: HWND, restoring: Option<HWND>) -> bool {
-        let mut first = true;
-        animate(self.width, next, |incoming, outgoing| {
-            let current = GetForegroundWindow();
-            if current != fg
-                && !restoring.is_some_and(|h| crate::dock::items::window_is_active(h, current))
+    /// 跟手和松手动画共用相同的两页坐标，进度为零时原窗口完全可见。
+    unsafe fn present(&self, next: bool, progress: f32) -> bool {
+        let (mut incoming, mut outgoing) = offsets(self.incoming.bounds.right, next, progress);
+        if self.floating {
+            incoming = self.incoming.shift(!next, 1.0 - progress);
+            if let Some(layer) = &self.outgoing {
+                outgoing = layer.shift(next, progress);
+            }
+        }
+        if !self.incoming.translate(incoming)
+            || self
+                .outgoing
+                .as_ref()
+                .is_some_and(|layer| !layer.translate(outgoing))
+        {
+            return false;
+        }
+        if self.floating {
+            let opacity = (progress.min(1.0 - progress) * 5.0).clamp(0.0, 1.0);
+            if SetLayeredWindowAttributes(
+                self.host.0,
+                windows::Win32::Foundation::COLORREF(0),
+                (opacity * 255.0) as u8,
+                LWA_ALPHA,
+            )
+            .is_err()
             {
                 return false;
             }
-            if !self.incoming.translate(incoming)
-                || self
-                    .outgoing
-                    .as_ref()
-                    .is_some_and(|layer| !layer.translate(outgoing))
-            {
-                return false;
-            }
-            if first {
-                let _ = ShowWindow(self.host.0, SW_SHOWNOACTIVATE);
-                first = false;
-            }
-            true
+        }
+        if !IsWindowVisible(self.host.0).as_bool() {
+            let _ = ShowWindow(self.host.0, SW_SHOWNOACTIVATE);
+        }
+        true
+    }
+
+    /// 直接从最后一帧完成或回弹，不重新播放整段动画。
+    unsafe fn settle(&self, next: bool, from: f32, commit: bool, fg: HWND) -> bool {
+        animate(from, if commit { 1.0 } else { 0.0 }, |p| {
+            GetForegroundWindow() == fg && self.present(next, p)
         })
     }
 }
 
-/// 各条横滑路径使用同一节拍。首帧提交后才开始计时，避免建窗耗时吃掉前半段位移。
-unsafe fn animate(width: i32, next: bool, mut frame: impl FnMut(i32, i32) -> bool) -> bool {
+/// 两页始终相差一个屏宽，避免分别取整产生一像素裂缝。
+fn offsets(width: i32, next: bool, progress: f32) -> (i32, i32) {
     let travel = if next { width } else { -width };
-    if !frame(travel, 0) {
+    let outgoing = -(travel as f32 * progress).round() as i32;
+    (travel + outgoing, outgoing)
+}
+
+/// 首帧就位后开始计时。行程越短，松手后等待时间越短。
+unsafe fn animate(from: f32, to: f32, mut frame: impl FnMut(f32) -> bool) -> bool {
+    if !frame(from) {
         return false;
     }
     let start = Instant::now();
-    let duration = Duration::from_millis(220);
+    let duration = 0.08 + 0.14 * (to - from).abs();
     loop {
         if DwmFlush().is_err() {
             return false;
         }
-        let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-        // 平滑加速再减速，避免三次缓出在前几帧突进大半屏。
-        let offset = (travel as f32 * (1.0 - t * t * (3.0 - 2.0 * t))).round() as i32;
-        if !frame(offset, offset - travel) {
+        let t = (start.elapsed().as_secs_f32() / duration).min(1.0);
+        if !frame(from + (to - from) * t * t * (3.0 - 2.0 * t)) {
             return false;
         }
         if t >= 1.0 {
@@ -455,6 +434,26 @@ impl Drop for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 方向反转和非整数像素进度下，两页不能错开或依次离场。
+    #[test]
+    fn live_pages_share_an_edge_and_reverse_without_drift() {
+        for width in [1365, 1920, 3840] {
+            for left in [true, false] {
+                let mut positions = Vec::new();
+                for step in 0..=100 {
+                    let (incoming, outgoing) = offsets(width, left, step as f32 / 100.0);
+                    assert_eq!((incoming - outgoing).abs(), width);
+                    assert_eq!(incoming.abs() + outgoing.abs(), width);
+                    assert!((outgoing.abs() * 100 - width * step).abs() <= 50);
+                    positions.push((incoming, outgoing));
+                }
+                for step in (0..=100).rev() {
+                    assert_eq!(offsets(width, left, step as f32 / 100.0), positions[step]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn stable_ring_survives_activation_closing_and_new_apps() {
@@ -560,6 +559,134 @@ mod tests {
         }
     }
 
+    /// 连续创建和释放预览，在同一帧左右取样，验证双向半滑、回弹、浮窗及最小化目标。
+    #[test]
+    #[ignore]
+    fn native_two_page_preview() {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::System::{ProcessStatus::*, Threading::*};
+        let _lock = win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        unsafe {
+            let area = win32::primary_monitor().unwrap().work;
+            let width = area.right - area.left;
+            let height = area.bottom - area.top;
+            let make = |style| {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP | WS_VISIBLE | WINDOW_STYLE(style),
+                    area.left,
+                    area.top,
+                    width,
+                    height,
+                    None,
+                    None,
+                    win32::hinstance(),
+                    None,
+                )
+                .unwrap();
+                let _ = UpdateWindow(hwnd);
+                hwnd
+            };
+            let white = make(6);
+            let black = make(4);
+            let sample = || {
+                for _ in 0..4 {
+                    DwmFlush().unwrap();
+                }
+                let dc = GetDC(None);
+                let colors = [-1, 1].map(|side| {
+                    GetPixel(
+                        dc,
+                        area.left + width / 2 + side * width / 8,
+                        area.top + height / 2,
+                    )
+                    .0
+                });
+                ReleaseDC(None, dc);
+                colors
+            };
+            let resources = || {
+                let mut counters = PROCESS_MEMORY_COUNTERS::default();
+                GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    &mut counters,
+                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+                .unwrap();
+                (
+                    GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+                    GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+                    counters.WorkingSetSize,
+                )
+            };
+            let before = sample();
+            let fg = GetForegroundWindow();
+            let mut records = Vec::new();
+            for mode in 0..3 {
+                if mode == 1 {
+                    let _ = ShowWindow(white, SW_SHOWMINNOACTIVE);
+                } else if mode == 2 {
+                    let _ = ShowWindow(white, SW_SHOWNOACTIVATE);
+                    for h in [white, black] {
+                        SetWindowPos(
+                            h,
+                            HWND_TOPMOST,
+                            area.left + width / 4,
+                            area.top + height / 4,
+                            width / 2,
+                            height / 2,
+                            SWP_NOACTIVATE,
+                        )
+                        .unwrap();
+                        let _ = UpdateWindow(h);
+                    }
+                }
+                for left in [true, false] {
+                    let slide = Slide::new(black, white).unwrap();
+                    assert!(slide.outgoing.is_some());
+                    // 停在不同进度逐帧取样，确认未松手时分界线随行程移动。
+                    if mode == 0 {
+                        for (progress, color) in
+                            [(0.25, before[0]), (0.75, 0xffffff), (0.25, before[0])]
+                        {
+                            assert!(slide.present(left, progress));
+                            assert_eq!(sample(), [color; 2]);
+                        }
+                    }
+                    assert!(slide.present(left, 0.5));
+                    let mid = sample();
+                    assert!(slide.settle(left, 0.5, false, fg));
+                    drop(slide);
+                    let after = sample();
+                    records.push((mode, left, mid, after));
+                }
+            }
+            let start = resources();
+            for _ in 0..30 {
+                let slide = Slide::new(black, white).unwrap();
+                assert!(slide.present(true, 0.5));
+                DwmFlush().unwrap();
+            }
+            let end = resources();
+            DestroyWindow(black).unwrap();
+            DestroyWindow(white).unwrap();
+            eprintln!(
+                "半程及回弹取样 {records:?}，30 次预览前后 USER、GDI、工作集 {start:?} -> {end:?}"
+            );
+            assert_eq!((start.0, start.1), (end.0, end.1));
+            for (mode, left, mid, after) in records {
+                let mut expected = [before[0], 0xffffff];
+                if !left {
+                    expected.reverse();
+                }
+                assert_eq!(mid, expected, "模式 {mode}");
+                assert_eq!(after, before);
+            }
+        }
+    }
+
     /// 仅在交互式 Windows 桌面运行。用黑白测试窗采样，确认中间帧不是空白宿主。
     #[test]
     #[ignore]
@@ -603,7 +730,7 @@ mod tests {
                 DwmFlush().unwrap();
             }
             let before = [pixel(50), pixel(250)];
-            let slide = Slide::new(black, white).unwrap();
+            let slide = Slide::new(HWND::default(), white).unwrap();
             assert!(slide.incoming.translate(200));
             let _ = ShowWindow(slide.host.0, SW_SHOWNOACTIVATE);
             for _ in 0..5 {
@@ -617,7 +744,7 @@ mod tests {
             }
             let clipped = [pixel(-50), pixel(50)];
             let host = slide.host.0;
-            let play = slide.play(false, GetForegroundWindow(), None);
+            let play = slide.settle(false, 0.0, true, GetForegroundWindow());
             let after = [pixel(50), pixel(250)];
             drop(slide);
             // 触控板和右键横滑均由后台线程置前，测试同样走正式的焦点交接和重试路径。
@@ -640,13 +767,12 @@ mod tests {
                 drop(frame);
 
                 // 从最小化还原时，原前台交给目标也不能打断滑入。
-                let fg = GetForegroundWindow();
                 let cover = backdrop::Backdrop::capture(area).unwrap();
                 let _ = ShowWindow(white, SW_RESTORE);
                 // 测试窗与动画同线程，没有独立消息循环处理还原后的重绘。
                 let _ = UpdateWindow(white);
                 let restored = Slide::new(HWND::default(), white).unwrap();
-                assert!(restored.play(dx < 0, fg, Some(white)));
+                assert!(restored.settle(dx < 0, 0.0, true, GetForegroundWindow()));
                 assert_eq!(pixel(50), 0xffffff);
                 drop(restored);
                 drop(cover);

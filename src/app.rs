@@ -218,6 +218,8 @@ static APP_PTR: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
 thread_local! {
+    /// 文件选择框和菜单接管消息循环时，UI 线程仍能独立发送心跳。
+    static UI_HEARTBEAT: RefCell<Option<Heartbeat>> = const { RefCell::new(None) };
     /// with_app 重入深度：模态菜单/DestroyWindow 期间同步派发的嵌套消息直接忽略，避免 `&mut` 别名。
     static HANDLER_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
@@ -1069,7 +1071,6 @@ pub struct App {
     pub text_scratch: DibTarget,
     pub tray: Tray,
     pub taskbar: TaskbarController,
-    pub heartbeat: Option<Heartbeat>,
     touchpad: crate::touchpad::Pad,
     pub guard_handle: Option<HANDLE>,
     pub docks: Vec<Dock>,
@@ -1280,7 +1281,6 @@ pub fn run(launch: StartupLaunch) -> i32 {
         text_scratch: DibTarget::default(),
         tray: Tray::new(hwnd, hinst),
         taskbar,
-        heartbeat: None,
         touchpad: Default::default(),
         guard_handle: None,
         docks: Vec::new(),
@@ -1387,6 +1387,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
     unsafe {
         (*ptr).shutdown();
     }
+    UI_HEARTBEAT.set(None);
     APP_PTR.store(0, Ordering::SeqCst);
     if let Some(mutex) = mutex {
         unsafe {
@@ -1403,7 +1404,7 @@ impl App {
     fn init(&mut self) {
         // 上次断电或主进程与守护进程同时退出时补做恢复。
         crate::touchpad::recover(None);
-        self.heartbeat = Heartbeat::create(std::process::id());
+        UI_HEARTBEAT.set(Heartbeat::create(std::process::id()));
         // 与窗口监控、顶部栏和守护进程初始化并行准备首屏图标。
         if self.config.topbar.enabled && tray_mirror::spawn_seed(self.hwnd, self.tray_icons.clone()) {
             self.tray_seed = TraySeed::Loading(None);
@@ -1450,9 +1451,7 @@ impl App {
     fn beat(&mut self) {
         if self.last_beat.elapsed() >= Duration::from_millis(1000) {
             self.last_beat = Instant::now();
-            if let Some(h) = &self.heartbeat {
-                h.signal();
-            }
+            signal_ui_heartbeat();
         }
     }
 
@@ -1696,9 +1695,7 @@ impl App {
 
     /// 复用鼠标横滑的每屏顺序、空间动画和反转设置。
     fn pad_input(&mut self, param: LPARAM) {
-        if let Some((gesture, screen)) = self.touchpad.input(param) {
-            crate::launchpad::gesture::perform_async(gesture, &self.config.gestures, screen);
-        }
+        self.touchpad.input(param, &self.config.gestures);
     }
 
     pub fn ensure_gesture_alive(&self) {
@@ -3545,7 +3542,15 @@ impl App {
         self.frame_on = true;
         self.last_frame = Instant::now();
         unsafe {
-            SetTimer(self.hwnd, TIMER_FRAME, 16, None);
+            // 16ms 在默认时钟粒度下可能跨两个时钟周期。使用窗口定时器下限，
+            // 由真实帧间隔推进动画，结束后仍立即停表。
+            let interval = if self.mouse_in_dock || self.edge_since.is_some() || self.dock_revealed
+                || self.docks.iter().any(|dock| dock.mouse_in || dock.animating()) {
+                USER_TIMER_MINIMUM
+            } else {
+                16
+            };
+            SetTimer(self.hwnd, TIMER_FRAME, interval, None);
         }
     }
 
@@ -7336,7 +7341,21 @@ impl App {
 
 // ---------- 窗口过程 ----------
 
+/// 只在 UI 线程实际处理消息时续期，真正阻塞时仍由守护进程按原超时恢复。
+fn signal_ui_heartbeat() {
+    UI_HEARTBEAT.with_borrow(|beat| {
+        if let Some(h) = beat {
+            h.signal();
+        }
+    });
+}
+
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 系统模态循环不会返回外层 GetMessage，且 with_app 会拦截重入。
+    // 在重入检查之前复用 1 秒定时器，既不重入业务逻辑，也不依赖后台线程代发。
+    if msg == WM_TIMER && wparam.0 == TIMER_SLOW {
+        signal_ui_heartbeat();
+    }
     let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
     let shell_hook = SHELL_HOOK_MSG.load(Ordering::SeqCst);
     match msg {
@@ -7500,6 +7519,78 @@ mod tests {
     use super::*;
     use crate::config::TopbarCfg;
     use crate::monitor::MaximizedWindow;
+
+    /// 在交互桌面验证原生选择框的嵌套消息循环，超过守护超时后选中测试程序并返回。
+    #[test]
+    #[ignore]
+    fn native_picker_keeps_ui_heartbeat() {
+        use windows::Win32::System::Threading::*;
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        let pid = std::process::id();
+        let path = std::env::current_exe().unwrap();
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let class = w!("DockLaunchpadPickerTest");
+            let instance = crate::win32::hinstance();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(main_proc),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&wc), 0);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, None, WS_POPUP, 0, 0, 1, 1,
+                None, None, instance, None).unwrap();
+            UI_HEARTBEAT.set(Heartbeat::create(pid));
+            let name = crate::win32::wide(crate::guard::heartbeat_event_name(pid));
+            let event = OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(0x100000), false, PCWSTR(name.as_ptr())).unwrap();
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            // 消息泵完全停止时不能有独立线程代发。
+            assert_eq!(SetTimer(hwnd, TIMER_SLOW, 1000, None), TIMER_SLOW);
+            assert_eq!(WaitForSingleObject(event, 1200), windows::Win32::Foundation::WAIT_TIMEOUT);
+            let thread = GetCurrentThreadId();
+            let raw = event.0 as isize;
+            let helper = std::thread::spawn(move || {
+                let event = HANDLE(raw as _);
+                let start = Instant::now();
+                let mut beats = 0;
+                while start.elapsed().as_millis() <= crate::guard::HEARTBEAT_TIMEOUT_MS as u128 + 500 {
+                    if WaitForSingleObject(event, 1500) == WAIT_OBJECT_0 {
+                        beats += 1;
+                    }
+                }
+                // 仅控制测试线程创建的文件选择框，绝不向用户的其他同名窗口输入。
+                let dialog = FindWindowW(w!("#32770"), w!("选择要添加的程序")).unwrap();
+                assert_eq!(GetWindowThreadProcessId(dialog, None), thread);
+                let file = crate::win32::wide(std::env::current_exe().unwrap());
+                // Explorer 样式的文件名输入框位于 cmb13 内部。
+                if let Ok(edit) = GetDlgItem(dialog, 0x47c)
+                    .and_then(|combo| FindWindowExW(combo, None, w!("ComboBox"), None))
+                    .and_then(|combo| FindWindowExW(combo, None, w!("Edit"), None))
+                {
+                    let _ = SetWindowTextW(edit, PCWSTR(file.as_ptr()));
+                    let button = GetDlgItem(dialog, 1).unwrap();
+                    PostMessageW(button, BM_CLICK, WPARAM(0), LPARAM(0)).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(800));
+                if GetWindowThreadProcessId(dialog, None) == thread {
+                    let _ = PostMessageW(dialog, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                beats
+            });
+            let files = hold_app(|| crate::win32::pick_app_files(hwnd));
+            let beats = helper.join().unwrap();
+            let _ = KillTimer(hwnd, TIMER_SLOW);
+            UI_HEARTBEAT.set(None);
+            CloseHandle(event).unwrap();
+            DestroyWindow(hwnd).unwrap();
+            windows::Win32::System::Ole::OleUninitialize();
+            eprintln!("选择框期间收到 {beats} 次心跳");
+            assert!(beats >= 9);
+            assert_eq!(files, vec![path]);
+        }
+    }
 
     #[test]
     fn tray_focus_tracks_discrete_input_and_ignores_pointer_motion() {
@@ -8234,7 +8325,6 @@ mod tests {
             text_scratch: DibTarget::default(),
             tray: Tray::new(dummy_hwnd, crate::win32::hinstance()),
             taskbar,
-            heartbeat: None,
             touchpad: Default::default(),
             guard_handle: None,
             docks: vec![dock],

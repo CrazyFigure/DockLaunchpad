@@ -34,13 +34,18 @@ pub fn influence(distance: f32, pitch: f32, range: f32) -> f32 {
     }
 }
 
-/// 半隐式欧拉弹簧步进（k 刚度、ζ 阻尼比）。返回 (位置, 速度)。
-pub fn spring_step(cur: f32, vel: &mut f32, target: f32, dt: f32, k: f32, zeta: f32) -> f32 {
-    let dt = dt.clamp(0.0, 0.05);
-    let c = 2.0 * k.sqrt() * zeta;
-    let a = -k * (cur - target) - c * *vel;
-    *vel += a * dt;
-    cur + *vel * dt
+/// 欠阻尼弹簧的解析解。约 100ms 出现第一次回弹，峰值约为放大量的 12%，
+/// 之后快速收稳。保持速度连续，帧长不均或快速移向相邻图标时也不会数值发散。
+pub fn spring_step(cur: f32, vel: &mut f32, target: f32, dt: f32) -> f32 {
+    const DECAY: f32 = 21.0;
+    const FREQUENCY: f32 = 31.0;
+    let delta = cur - target;
+    let (sin, cos) = (FREQUENCY * dt).sin_cos();
+    let attenuation = (-DECAY * dt).exp();
+    let slope = (*vel + DECAY * delta) / FREQUENCY;
+    let offset = (delta * cos + slope * sin) * attenuation;
+    *vel = (slope * cos - delta * sin) * FREQUENCY * attenuation - DECAY * offset;
+    target + offset
 }
 
 /// 指数趋近（用于显隐滑动与颜色过渡），reduce_motion 时直接到位。
@@ -150,9 +155,24 @@ mod tests {
         let mut v = 0.0;
         let mut cur = 1.0;
         for _ in 0..120 {
-            cur = spring_step(cur, &mut v, 1.5, 1.0 / 60.0, 180.0, 0.75);
+            cur = spring_step(cur, &mut v, 1.5, 1.0 / 60.0);
         }
         assert!((cur - 1.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn hover_rebounds_once_then_settles_across_uneven_frames() {
+        let run = |steps: &[f32]| {
+            let (mut x, mut v) = (1.0, 0.0);
+            for &ms in steps {
+                x = spring_step(x, &mut v, 1.5, ms / 1000.0);
+            }
+            x
+        };
+        let peak = run(&[10.0; 10]);
+        assert!((1.55..1.57).contains(&peak));
+        assert!((peak - run(&[8.0, 32.0, 50.0, 10.0])).abs() < 1e-5);
+        assert!((run(&[10.0; 25]) - 1.5).abs() < 0.005);
     }
 
     #[test]

@@ -132,6 +132,8 @@ pub struct Dock {
     pub trigger_visible: bool,
     pub dirty: bool,
     pub show_t: f32,
+    // 仅显隐进度变化时直接复用上一帧已绘制的整条 Dock。
+    slide_only: bool,
     pub want_visible: bool,
     pub hover: Option<usize>,
     pub mouse: (f32, f32),
@@ -149,6 +151,8 @@ pub struct Dock {
     pub backdrop_dirty: bool,
     // 液态玻璃低分辨率背景条带缓存（classic 模式下为 None，零常驻内存）
     pub glass_strip: Option<DockGlassStrip>,
+    // 仅在悬停波浪期间复用胶囊中段，静止、隐藏、重新采样时释放。
+    glass_band: Option<render::GlassBand>,
     pub glass_dirty: bool,
     pub color_dark: bool,
     color_from_top: Rgb,
@@ -268,6 +272,7 @@ impl Dock {
                 trigger_visible: false,
                 dirty: true,
                 show_t: 0.0,
+                slide_only: false,
                 want_visible: false,
                 hover: None,
                 mouse: (0.0, 0.0),
@@ -282,6 +287,7 @@ impl Dock {
                 backdrop_rgb: None,
                 backdrop_dirty: true,
                 glass_strip: None,
+                glass_band: None,
                 glass_dirty: appearance.dock_material == "liquid_glass",
                 color_dark: init_dark,
                 color_from_top: init_top,
@@ -308,6 +314,7 @@ impl Dock {
     }
 
     pub fn apply_appearance(&mut self, appearance: &Appearance) {
+        self.glass_band = None;
         self.apply_backdrop_color(self.backdrop_rgb, appearance, true);
         self.backdrop_dirty = true;
         if appearance.dock_material == "liquid_glass" {
@@ -350,6 +357,7 @@ impl Dock {
 
     /// 刷新液态玻璃背景条带缓存（由后台/隐藏首帧采样回调写入）。
     pub fn apply_glass_strip(&mut self, strip: Option<DockGlassStrip>, appearance: &Appearance) {
+        self.glass_band = None;
         if appearance.dock_material != "liquid_glass" {
             self.glass_strip = None;
             self.glass_dirty = false;
@@ -608,6 +616,7 @@ impl Dock {
 
     /// 重新计算基础布局与窗口尺寸/位置（配置或条目变化时调用）。
     pub fn relayout(&mut self, cfg: &DockCfg, appearance: &Appearance) {
+        self.glass_band = None;
         self.icon_px_cached = dp(cfg.icon_size_dp, self.dpi);
         self.gap_px = dp(cfg.icon_gap_dp, self.dpi);
         self.corner_dp = appearance.dock_corner_radius_dp;
@@ -911,12 +920,20 @@ impl Dock {
         let mut animating = false;
         // 显隐
         let target_t = if self.want_visible { 1.0 } else { 0.0 };
-        let new_t = layout::ease_to(self.show_t, target_t, dt_ms, if reduce { 0.0 } else { 200.0 }, reduce);
-        if (new_t - self.show_t).abs() > 0.0005 {
-            animating = true;
-        }
-        self.show_t = new_t;
+        // 用连续相位驱动显隐，反向移回时从当前位置折返，避免指数趋近的首帧突跳和长尾。
+        let previous = self.show_t;
+        let step = dt_ms / if self.want_visible { 210.0 } else { 180.0 };
+        self.show_t = if reduce {
+            target_t
+        } else if self.want_visible {
+            (previous + step).min(1.0)
+        } else {
+            (previous - step).max(0.0)
+        };
+        let sliding = self.show_t != previous;
+        self.slide_only = false;
         if !self.want_visible && self.show_t <= 0.001 {
+            self.glass_band = None;
             if self.window_visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd_overlay, SW_HIDE);
@@ -950,7 +967,8 @@ impl Dock {
         // 放大弹簧（拖拽期间无过冲平滑回落到 1.0x，避免胶囊边缘抖动）
         let mouse_x = if self.mouse_in { Some(self.mouse.0) } else { None };
         let pitch = (self.icon_px() + self.gap_px) as f32;
-        let cap_left = self.capsule_rect().left as f32;
+        // 基准中心必须配静止胶囊的原点，否则左边缘随放大移动，反过来把波峰推向右侧。
+        let cap_left = self.base_capsule_rect().left as f32;
         let n = self.entry_count();
         for i in 0..n.min(self.scales.len()) {
             let base = *self.base_centers.get(i).unwrap_or(&0.0);
@@ -971,9 +989,18 @@ impl Dock {
                     _ => 1.0,
                 };
                 let before = self.scales[i];
-                self.scales[i] = layout::spring_step(before, &mut self.vels[i], target, dt, 260.0, 0.84);
-                if (self.scales[i] - target).abs() > 0.002 || self.vels[i].abs() > 0.02 {
+                if before == target && self.vels[i] == 0.0 {
+                    continue;
+                }
+                let next = layout::spring_step(before, &mut self.vels[i], target, dt);
+                if !reduce && ((next - target).abs() > 0.002 || self.vels[i].abs() > 0.02) {
+                    self.scales[i] = next;
                     animating = true;
+                } else {
+                    // 最后一帧也要提交，避免微小残差在下一次悬停时累积。
+                    self.scales[i] = target;
+                    self.vels[i] = 0.0;
+                    self.dirty |= before != target;
                 }
             }
         }
@@ -982,6 +1009,7 @@ impl Dock {
             let next = if reduce { 1.0 } else { prog + dt_ms / 480.0 };
             if next >= 1.0 {
                 self.bounce = None;
+                self.dirty = true;
             } else {
                 self.bounce = Some((idx, next));
                 animating = true;
@@ -989,7 +1017,7 @@ impl Dock {
         }
         // 布局（拖拽期间把各条目缩放映射至其让位后的视觉槽位，防止让位图标借用旧槽位缩放瞬间变大）
         let seps = self.separator_after();
-        let layout_scales: Vec<f32> = if let Some(d) = &self.drag {
+        let layout_scales = if let Some(d) = &self.drag {
             let pinned = pinned_app_indices(&self.entries.apps);
             let mut vs = vec![1.0f32; n];
             for orig in 0..n.min(self.scales.len()) {
@@ -1001,9 +1029,9 @@ impl Dock {
                     vs[vis] = self.scales[orig];
                 }
             }
-            vs
+            std::borrow::Cow::Owned(vs)
         } else {
-            self.scales.clone()
+            std::borrow::Cow::Borrowed(self.scales.as_slice())
         };
         self.layout = layout::compute(
             n,
@@ -1060,6 +1088,13 @@ impl Dock {
                 animating = true;
             }
         }
+        // 最后一帧也提交到目标位置。任何悬停、弹跳或背景变化都走正常重绘。
+        self.slide_only = sliding && !animating && !self.dirty && self.window_visible
+            && self.drag.is_none() && !self.drop_settle && !self.mouse_in;
+        animating |= self.show_t != target_t || sliding;
+        if !animating {
+            self.glass_band = None;
+        }
         self.last_tick = Instant::now();
         animating
     }
@@ -1071,7 +1106,7 @@ impl Dock {
             || self.drop_settle
             || self.scales.iter().enumerate().any(|(i, s)| {
                 let base = *self.base_centers.get(i).unwrap_or(&0.0);
-                let d = if self.mouse_in { (self.mouse.0 - self.capsule_rect().left as f32 - base).abs() } else { f32::MAX };
+                let d = if self.mouse_in { (self.mouse.0 - self.base_capsule_rect().left as f32 - base).abs() } else { f32::MAX };
                 let t = if self.mouse_in && self.magnify_scale > 1.0 {
                     1.0 + (self.magnify_scale - 1.0) * layout::influence(d, (self.icon_px() + self.gap_px) as f32, self.magnify_range)
                 } else {
@@ -1485,6 +1520,75 @@ mod tests {
         }
     }
 
+    /// 通过真实分层窗口绘制快速扫过的连续帧；仅在交互桌面单独运行。
+    #[test]
+    #[ignore]
+    fn native_dock_hover_sweep() {
+        use icons::{IconCache, IconWorker, DOCK_ICON_SRC_SIZE};
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        let mon = crate::win32::primary_monitor().unwrap();
+        let cfg = DockCfg::default();
+        let appearance = Appearance::default();
+        let mut dock = Dock::new(std::ptr::null_mut(), mon, &cfg, &appearance).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = IconWorker::start(HWND::default(), dir.path().to_owned());
+        let icons = IconCache::default();
+        let size = DOCK_ICON_SRC_SIZE;
+        icons.insert("test", size, std::sync::Arc::new(vec![255; (size * size * 4) as usize]),
+            size, size, icons::current_generation());
+        dock.set_entries(EntryList {
+            apps: (0..16).map(|i| items::Entry {
+                id: i.to_string(), pinned: Some(i), running_exe: None,
+                label: i.to_string(), icon_key: "test".into(), windows: Vec::new(),
+            }).collect(),
+            right: Vec::new(),
+        });
+        dock.relayout(&cfg, &appearance);
+        dock.want_visible = true;
+        dock.show_t = 1.0;
+        dock.mouse_in = true;
+        let mut ctx = render::RenderCtx {
+            cfg: &cfg, appearance: &appearance, icons: &icons, worker: &worker,
+            text_scratch: &mut DibTarget::default(), tooltip_font: dock.tooltip_font,
+            trash_full: false, suppress_tooltip: false,
+        };
+        let mut timings = Vec::new();
+        let buffer = dock.target.ptr;
+        let left = dock.base_capsule_rect().left as f32 + dock.base_centers[0];
+        for frame in 0..120 {
+            let t = Instant::now();
+            dock.mouse.0 = left + (dock.base_centers[15] - dock.base_centers[0]) *
+                (1.0 - (frame as f32 / 60.0 - 1.0).abs());
+            dock.tick(12.0, &cfg, &appearance, 150);
+            render::render(&mut dock, &mut ctx);
+            timings.push(t.elapsed().as_micros());
+            assert_eq!(dock.target.ptr, buffer);
+            assert!(dock.window_visible);
+        }
+        timings.sort_unstable();
+        eprintln!("Dock {:?}，DPI {}，120 帧绘制耗时中位数 {} 微秒，P95 {} 微秒",
+            dock.win_size, mon.dpi, timings[60], timings[114]);
+        // 显隐中途反向不跳帧，静态段直接复用已绘制的 DIB，最终停表释放临时缓存。
+        dock.mouse_in = false;
+        for _ in 0..50 { dock.tick(12.0, &cfg, &appearance, 150); }
+        assert!(dock.glass_band.is_none());
+        let mut reused = 0;
+        for (show, frames) in [(false, 7), (true, 5), (false, 18), (true, 20)] {
+            dock.set_want_visible(show);
+            for _ in 0..frames {
+                let prev = dock.show_t;
+                dock.tick(12.0, &cfg, &appearance, 150);
+                assert!((dock.show_t - prev).abs() < 0.07);
+                reused += usize::from(dock.slide_only);
+                render::render(&mut dock, &mut ctx);
+            }
+            if frames == 18 { assert!(!dock.window_visible); }
+        }
+        assert!(reused > 30 && dock.window_visible);
+        assert_eq!(crate::win32::window_rect(dock.hwnd_overlay), Some(dock.win_rect));
+        dock.destroy();
+    }
+
     #[test]
     fn dock_stateful_drag_preserves_grab_offset_animates_slots_and_detects_remove_zones() {
         use crate::dock::items::{Entry, EntryList, FuncEntry, FuncKind};
@@ -1517,6 +1621,20 @@ mod tests {
         dock.relayout(&cfg, &app_cfg);
         dock.want_visible = true;
         dock.show_t = 1.0;
+
+        // 放大改变胶囊的宽度，但固定光标对应的中心应保持不变，左右两侧同步回弹。
+        dock.mouse_in = true;
+        dock.mouse.0 = dock.base_capsule_rect().left as f32 + dock.base_centers[1];
+        for _ in 0..10 {
+            dock.tick(10.0, &cfg, &app_cfg, 150);
+            assert!((dock.scales[0] - dock.scales[2]).abs() < 0.001);
+        }
+        assert!(dock.scales[1] > dock.magnify_scale);
+        dock.mouse_in = false;
+        for _ in 0..50 {
+            dock.tick(10.0, &cfg, &app_cfg, 150);
+        }
+        assert!(dock.scales.iter().all(|&scale| scale == 1.0));
 
         // 模拟按下第 0 项右侧偏 12px 处起拖
         let cap = dock.capsule_rect();
