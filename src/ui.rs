@@ -4389,149 +4389,39 @@ pub fn draw_settings_icon(sf: &mut Surface, cx: f32, cy: f32, size: f32) {
     sf.stroke_circle(cx, cy, size * 0.115, 1.0, (1.0, 1.0, 1.0, 0.35));
 }
 
-/// 绘制与 WinLaunchpad 一致的「启动台」图标（45° 蓝紫渐变圆角方框 + 居中 3×3 白色圆角网格）。
+/// 只解码一次内嵌的 256px 图稿，复用现有的预乘像素转换与缩放逻辑。
+fn decode_badge(png: &[u8]) -> Option<IconPixels> {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
+
+    // Windows 的图标资源支持直接传入 PNG。转换函数接管并释放 HICON。
+    let icon = unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 256, 256, LR_DEFAULTCOLOR) }.ok()?;
+    crate::dock::icons::hicon_to_pixels(icon, 256)
+}
+
+/// 从 ICO 目录中取出 256px 原图，让应用内徽标与程序图标共用同一份资源。
+fn app_badge_pixels() -> Option<IconPixels> {
+    let ico = include_bytes!("../assets/app.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    // ICO 的宽高字节以 0 表示 256，目录项最后八字节依次为长度和偏移。
+    let entry = ico[6..].chunks_exact(16).take(count).find(|e| e[0] == 0 && e[1] == 0)?;
+    let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+    decode_badge(ico.get(offset..offset + len)?)
+}
+
+/// Dock 与设置页共用三格星芒入口，保持原有 92% 的可见宽度。
 pub fn draw_launchpad_icon(sf: &mut Surface, cx: f32, cy: f32, size: f32) {
-    if size <= 1.0 {
-        return;
-    }
-    // 复用 WinLaunchpad/assets/app.ico 与 draw_app_badge 的比例，外框占图标槽位 92%（与设置图标等宽）
-    let box_size = size * 0.92;
-    let half = box_size * 0.5;
-    let (fl, ft, fr, fb) = (cx - half, cy - half, cx + half, cy + half);
-    let rad = box_size * (29.0 / 240.0);
-
-    // 45° 对角线渐变底板（左上 #4F7CFF → 右下 #7B3FE4），按像素 SDF 精确抗锯齿
-    let (x0, y0, x1, y1) = sf.clamp_bounds(
-        fl.floor() as i32 - 1,
-        ft.floor() as i32 - 1,
-        fr.ceil() as i32 + 1,
-        fb.ceil() as i32 + 1,
-    );
-    let span = (box_size * 2.0).max(1.0);
-    let (c1r, c1g, c1b) = (0x4F as f32 / 255.0, 0x7C as f32 / 255.0, 1.0);
-    let (c2r, c2g, c2b) = (0x7B as f32 / 255.0, 0x3F as f32 / 255.0, 0xE4 as f32 / 255.0);
-    for y in y0..y1 {
-        let fy = y as f32 + 0.5;
-        for x in x0..x1 {
-            let fx = x as f32 + 0.5;
-            let d = Surface::sd_rrect(fx, fy, fl, ft, fr, fb, rad);
-            if d < 0.5 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let t = (((fx - fl) + (fy - ft)) / span).clamp(0.0, 1.0);
-                let cr = c1r + (c2r - c1r) * t;
-                let cg = c1g + (c2g - c1g) * t;
-                let cb = c1b + (c2b - c1b) * t;
-                sf.blend(x, y, (cr, cg, cb, cov));
-            }
-        }
-    }
-
-    // 居中 3×3 白色圆角网格（格宽 52、间距 16、圆角半径 6 / 240，全浮点坐标杜绝缩放抖动）
-    let cell = box_size * (52.0 / 240.0);
-    let gap = box_size * (16.0 / 240.0);
-    let cell_rad = (box_size * (6.0 / 240.0)).max(0.9);
-    let total = cell * 3.0 + gap * 2.0;
-    let ox = cx - total * 0.5;
-    let oy = cy - total * 0.5;
-    let white = rgb(0xFFFFFF, 1.0);
-    for row in 0..3 {
-        for col in 0..3 {
-            let gx = ox + col as f32 * (cell + gap);
-            let gy = oy + row as f32 * (cell + gap);
-            sf.fill_rrect_f(gx, gy, gx + cell, gy + cell, cell_rad, white);
-        }
+    static ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
+    if let Some(icon) = ICON.get_or_init(|| decode_badge(include_bytes!("../assets/launchpad.png"))) {
+        sf.draw_icon_bilinear(icon, cx, cy, size * (0.92 / 0.96), false, 0.0);
     }
 }
 
-/// 绘制 DockLaunchpad 融合徽标（与 assets/app.ico 一致：45° 渐变圆角底板 + 顶栏条 + 居中 3×3 白色网格 + 底部 Dock 胶囊与三色方块）。
+/// A2 九宫格与 Dock 托盘。扣除图稿两侧各 2% 的透明留白，保留原徽标尺寸。
 pub fn draw_app_badge(surface: &mut Surface, cx: f32, cy: f32, size: f32, scale: f32) {
-    let half = size * 0.5;
-    let (fl, ft, fr, fb) = (cx - half, cy - half, cx + half, cy + half);
-    let r = RECT {
-        left: fl.round() as i32,
-        top: ft.round() as i32,
-        right: fr.round() as i32,
-        bottom: fb.round() as i32,
-    };
-    let rad = size * (56.0 / 240.0);
-    let shadow = RECT {
-        left: r.left,
-        top: r.top + (2.5 * scale).round() as i32,
-        right: r.right,
-        bottom: r.bottom + (3.5 * scale).round() as i32,
-    };
-    surface.fill_rrect(&shadow, rad, (0.0, 0.0, 0.0, 0.14));
-
-    // 45° 对角线渐变底板（#243B9E → #06B6F4）
-    let (x0, y0, x1, y1) = surface.clamp_bounds(
-        fl.floor() as i32 - 1,
-        ft.floor() as i32 - 1,
-        fr.ceil() as i32 + 1,
-        fb.ceil() as i32 + 1,
-    );
-    let span = (size * 2.0).max(1.0);
-    let (c1r, c1g, c1b) = (0x24 as f32 / 255.0, 0x3B as f32 / 255.0, 0x9E as f32 / 255.0);
-    let (c2r, c2g, c2b) = (0x06 as f32 / 255.0, 0xB6 as f32 / 255.0, 0xF4 as f32 / 255.0);
-    for y in y0..y1 {
-        let fy = y as f32 + 0.5;
-        for x in x0..x1 {
-            let fx = x as f32 + 0.5;
-            let d = Surface::sd_rrect(fx, fy, fl, ft, fr, fb, rad);
-            if d < 0.5 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let t = (((fx - fl) + (fy - ft)) / span).clamp(0.0, 1.0);
-                let cr = c1r + (c2r - c1r) * t;
-                let cg = c1g + (c2g - c1g) * t;
-                let cb = c1b + (c2b - c1b) * t;
-                surface.blend(x, y, (cr, cg, cb, cov));
-            }
-        }
-    }
-    surface.stroke_rrect(&r, rad, (1.0 * scale).max(1.0), (1.0, 1.0, 1.0, 0.24));
-
-    // 顶部白色圆角菜单栏条
-    let bar_w = size * (168.0 / 240.0);
-    let bar_h = (size * (18.0 / 240.0)).max(2.0);
-    let bar_l = cx - bar_w * 0.5;
-    let bar_t = ft + size * (28.0 / 240.0);
-    surface.fill_rrect_f(bar_l, bar_t, bar_l + bar_w, bar_t + bar_h, bar_h * 0.5, rgb(0xFFFFFF, 0.94));
-
-    // 中部居中 3×3 白色圆角网格
-    let cell = size * (20.0 / 240.0);
-    let gap = size * (10.0 / 240.0);
-    let cell_rad = (size * (6.0 / 240.0)).max(0.8);
-    let grid_w = cell * 3.0 + gap * 2.0;
-    let gx0 = cx - grid_w * 0.5;
-    let gy0 = ft + size * (64.0 / 240.0);
-    let white = rgb(0xFFFFFF, 0.96);
-    for row in 0..3 {
-        for col in 0..3 {
-            let gx = gx0 + col as f32 * (cell + gap);
-            let gy = gy0 + row as f32 * (cell + gap);
-            surface.fill_rrect_f(gx, gy, gx + cell, gy + cell, cell_rad, white);
-        }
-    }
-
-    // 底部 Dock 胶囊 + 三色圆角方块
-    let dock_w = size * (156.0 / 240.0);
-    let dock_h = (size * (46.0 / 240.0)).max(4.0);
-    let dock_l = cx - dock_w * 0.5;
-    let dock_t = fb - size * (30.0 / 240.0) - dock_h;
-    surface.fill_rrect_f(
-        dock_l,
-        dock_t,
-        dock_l + dock_w,
-        dock_t + dock_h,
-        dock_h * 0.5,
-        rgb(0xFFFFFF, 0.93),
-    );
-    let colors = [0xFF5F57u32, 0xFEBC2E, 0x28C840];
-    let sq = size * (28.0 / 240.0);
-    let step = size * (42.0 / 240.0);
-    let sy = dock_t + (dock_h - sq) * 0.5;
-    for (i, col) in colors.iter().enumerate() {
-        let sx = cx + (i as f32 - 1.0) * step - sq * 0.5;
-        surface.fill_rrect_f(sx, sy, sx + sq, sy + sq, sq * 0.28, rgb(*col, 1.0));
+    static ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
+    if let Some(icon) = ICON.get_or_init(app_badge_pixels) {
+        surface.draw_icon_bilinear(icon, cx, cy, size / 0.96, true, 3.0 * scale);
     }
 }
 
@@ -4870,76 +4760,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_badge_renders_merged_top_grid_and_dock_capsule() {
-        let (w, h) = (128, 128);
-        let mut buf = vec![0xFFFF_FFFFu32; w * h];
-        let mut sf = Surface {
-            w,
-            h,
-            ptr: buf.as_mut_ptr(),
-            clip: None,
-        };
-        draw_app_badge(&mut sf, 64.0, 64.0, 96.0, 1.0);
-        // 左上内部底板应为偏蓝渐变
-        let bg = buf[30 * w + 30];
-        assert!((bg & 0xFF) > ((bg >> 16) & 0xFF));
-        // 中部 3x3 中心格区域应偏亮白
-        let center = buf[54 * w + 64];
-        assert!(((center >> 16) & 0xFF) > 220 && (center & 0xFF) > 220);
-        // 底部 Dock 胶囊中部偏左（避开红/黄方块之间）应偏白
-        let dock = buf[90 * w + 54];
-        assert!(((dock >> 16) & 0xFF) > 220 && (dock & 0xFF) > 220);
-        // 徽标外角保持原背景（白色不透明）
-        assert_eq!(buf[0], 0xFFFF_FFFF);
+    fn app_badge_renders_spaced_grid_and_dock() {
+        // 100px 图稿对应 96px 可见底板，直接按选稿坐标检验格宽和间隙。
+        let mut buf = vec![0u32; 100 * 100];
+        let mut sf = Surface { w: 100, h: 100, ptr: buf.as_mut_ptr(), clip: None };
+        draw_app_badge(&mut sf, 50.0, 50.0, 96.0, 1.0);
+        let red = |x: usize, y: usize| (buf[y * 100 + x] >> 16) & 255;
+        for y in [24, 45, 66] {
+            for x in [29, 50, 71] {
+                assert!(red(x, y) > 80);
+            }
+        }
+        // 保留缩小后的方块边界与底部托盘前沿。
+        assert!(red(56, 45) > 170 && red(57, 45) < 130);
+        assert!(red(39, 24) < 110 && red(50, 80) > 235);
+        assert_eq!(buf[0], 0);
     }
 
     #[test]
-    fn launchpad_icon_renders_blue_purple_gradient_and_white_grid() {
-        let (w, h) = (128, 128);
-        let mut buf = vec![0u32; w * h];
-        let mut sf = Surface {
-            w,
-            h,
-            ptr: buf.as_mut_ptr(),
-            clip: None,
-        };
-        draw_launchpad_icon(&mut sf, 64.0, 64.0, 128.0);
-
-        // 正中心属于 3×3 九宫格第 (1,1) 个白色方块，应呈纯白不透明
-        let center = buf[64 * w + 64];
-        assert_eq!(center >> 24, 0xFF);
-        assert!(((center >> 16) & 0xFF) > 250);
-        assert!(((center >> 8) & 0xFF) > 250);
-        assert!((center & 0xFF) > 250);
-
-        // 九宫格行间隙中心（(1,1) 与 (0,1) 方块之间）应透出渐变底色而非纯白
-        let gap_px = buf[47 * w + 64];
-        assert_eq!(gap_px >> 24, 0xFF);
-        assert!((gap_px & 0xFF) > ((gap_px >> 8) & 0xFF));
-
-        // 左上角内框渐变区域偏蓝（#4F7CFF），右下角内框渐变区域偏紫（#7B3FE4）
-        let tl = buf[12 * w + 12];
-        assert_eq!(tl >> 24, 0xFF);
-        assert!((tl & 0xFF) > ((tl >> 16) & 0xFF));
-        let br = buf[116 * w + 116];
-        assert_eq!(br >> 24, 0xFF);
-        assert!(((br >> 16) & 0xFF) > ((br >> 8) & 0xFF));
-        assert!((br & 0xFF) > ((br >> 8) & 0xFF));
-
-        // 画布最外角保持全透明
-        assert_eq!(buf[0], 0);
-
-        // 设置页小尺寸（24px）与悬停小数尺寸均应稳定渲染且中心为白格
-        let mut small = vec![0u32; 32 * 32];
-        let mut sf_small = Surface {
-            w: 32,
-            h: 32,
-            ptr: small.as_mut_ptr(),
-            clip: None,
-        };
-        draw_launchpad_icon(&mut sf_small, 16.0, 16.0, 24.0);
-        let sc = small[16 * 32 + 16];
-        assert!(((sc >> 16) & 0xFF) > 245 && ((sc >> 8) & 0xFF) > 245 && (sc & 0xFF) > 245);
+    fn launchpad_icon_renders_tiles_and_sparkle() {
+        // 覆盖设置页小图标、Dock 悬停小数尺寸以及大图标。
+        for size in [24.0, 48.5, 128.0] {
+            let mut buf = vec![0u32; 128 * 128];
+            let mut sf = Surface { w: 128, h: 128, ptr: buf.as_mut_ptr(), clip: None };
+            draw_launchpad_icon(&mut sf, 64.0, 64.0, size);
+            let d = (size * 0.15_f32).round() as usize;
+            let pixel = |x: usize, y: usize| buf[y * 128 + x];
+            for (x, y) in [(64 - d, 64 - d), (64 - d, 64 + d), (64 + d, 64 + d)] {
+                assert!((pixel(x, y) >> 16 & 255) > 180);
+            }
+            let star = pixel(64 + d, 64 - d);
+            assert!((star >> 8 & 255) > 220 && (star >> 16 & 255) < 170);
+            assert!((pixel(64, 64) >> 16 & 255) < 100);
+            assert_eq!(buf[0], 0);
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
-﻿# 生成 assets/app.ico：融合徽标 = 渐变圆角底板 + 顶部菜单栏 + 居中 3x3 启动台网格 + 底部 Dock 胶囊与三色方块。
-# 用法：powershell -ExecutionPolicy Bypass -File tools\make_icon.ps1
+﻿# 生成晴空系列主图标和启动台入口，共用 100 × 100 设计坐标。
+# 用法：pwsh -File tools/make_icon.ps1
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 function New-RoundedPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
@@ -13,65 +14,89 @@ function New-RoundedPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) 
     return $p
 }
 
-function New-IconPng([int]$size) {
-    $base = 256
+# 按选稿的斜向渐变填充，三色底板在中点过渡到亮蓝。
+function Fill-IconPath($g, $path, [string[]]$colors) {
+    $bounds = $path.GetBounds()
+    $start = [System.Drawing.PointF]::new($bounds.X, $bounds.Y)
+    $end = [System.Drawing.PointF]::new($bounds.X + 0.32 * $bounds.Width, $bounds.Bottom)
+    $stops = [System.Drawing.Drawing2D.ColorBlend]::new($colors.Count)
+    $stops.Colors = @($colors | ForEach-Object { [System.Drawing.ColorTranslator]::FromHtml("#$_") })
+    $stops.Positions = if ($colors.Count -eq 3) { @(0, 0.5, 1) } else { @(0, 1) }
+    $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($start, $end, $stops.Colors[0], $stops.Colors[-1])
+    $brush.WrapMode = 'TileFlipXY'
+    $brush.InterpolationColors = $stops
+    $g.FillPath($brush, $path)
+    $brush.Dispose()
+    $path.Dispose()
+}
+
+function New-IconPng([int]$size, [switch]$Launchpad) {
+    # 超采样后统一缩小，保留小尺寸下的圆角和网格间隙。
+    $base = 800
     $bmp = New-Object System.Drawing.Bitmap $base, $base
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'
     $g.Clear([System.Drawing.Color]::Transparent)
+    $g.ScaleTransform(8, 8)
+    Fill-IconPath $g (New-RoundedPath 2 2 96 96 24) @('59ccff','247dff','243bd4')
+    $rim = New-RoundedPath 2.7 2.7 94.6 94.6 23.3
+    $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(66,255,255,255), 1.4)
+    $g.DrawPath($pen, $rim)
+    $rim.Dispose()
+    $pen.Dispose()
 
-    # 外层 45 度渐变圆角底板（深靛蓝到澄澈天蓝）
-    $board = New-RoundedPath 8 8 240 240 56
-    $c1 = [System.Drawing.Color]::FromArgb(255, 0x24, 0x3B, 0x9E)
-    $c2 = [System.Drawing.Color]::FromArgb(255, 0x06, 0xB6, 0xF4)
-    $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush ([System.Drawing.RectangleF]::new(8, 8, 240, 240)), $c1, $c2, 45.0
-    $g.FillPath($brush, $board)
+    $ice = @('ffffff','c7eeff')
+    $blue = @('ffffff','92cfff')
+    $cyan = @('9dffff','42dfff')
+    if ($Launchpad) {
+        # 启动台沿用 A 的三块方格和右上四芒星。
+        Fill-IconPath $g (New-RoundedPath 21 21 26 26 7) $ice
+        Fill-IconPath $g (New-RoundedPath 21 53 26 26 7) $blue
+        Fill-IconPath $g (New-RoundedPath 53 53 26 26 7) $ice
+        $star = [System.Drawing.Drawing2D.GraphicsPath]::new()
+        $star.AddBezier(64,19,65.3,15,66.7,15,68,19)
+        $star.AddBezier(68,19,71,29,72,29,81,32)
+        $star.AddBezier(81,32,84.4,33.3,84.4,34.7,81,36)
+        $star.AddBezier(81,36,72,39,71,40,68,49)
+        $star.AddBezier(68,49,66.7,52.4,65.3,52.4,64,49)
+        $star.AddBezier(64,49,61,40,60,39,51,36)
+        $star.AddBezier(51,36,47.6,34.7,47.6,33.3,51,32)
+        $star.AddBezier(51,32,60,29,61,28,64,19)
+        $star.CloseFigure()
+        Fill-IconPath $g $star $cyan
+    } else {
+        # A2 的浅蓝托盘及白色前沿位于最后一排图标下方。
+        $dock = [System.Drawing.Drawing2D.GraphicsPath]::new()
+        $dock.AddBezier(14,68,15,65,16,65,19,65)
+        $dock.AddLine(19,65,81,65)
+        $dock.AddBezier(81,65,84,65,85,65,86,68)
+        $dock.AddLine(86,68,90,77)
+        $dock.AddBezier(90,77,92,82,89,84,84,84)
+        $dock.AddLine(84,84,16,84)
+        $dock.AddBezier(16,84,11,84,8,82,10,77)
+        $dock.CloseFigure()
+        $tray = [System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml('#bdeaff'))
+        $g.FillPath($tray, $dock)
+        $edge = New-RoundedPath 11 77 78 6 3
+        $g.FillPath([System.Drawing.Brushes]::White, $edge)
+        $edge.Dispose()
+        $tray.Dispose()
+        $dock.Dispose()
 
-    # 顶部白色圆角菜单栏条
-    $barBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(238, 255, 255, 255))
-    $bar = New-RoundedPath 44 36 168 18 9
-    $g.FillPath($barBrush, $bar)
-
-    # 中部居中 3x3 启动台白色圆角方块网格
-    $cell = 20
-    $gap = 10
-    $gridW = $cell * 3 + $gap * 2
-    $gx0 = ($base - $gridW) / 2.0
-    $gy0 = 72.0
-    $gridBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(245, 255, 255, 255))
-    for ($row = 0; $row -lt 3; $row++) {
-        for ($col = 0; $col -lt 3; $col++) {
-            $cx = $gx0 + $col * ($cell + $gap)
-            $cy = $gy0 + $row * ($cell + $gap)
-            $sq = New-RoundedPath $cx $cy $cell $cell 6
-            $g.FillPath($gridBrush, $sq)
-            $sq.Dispose()
+        # 原稿格宽 16，缩小一成，中心间距仍为 21。
+        $cell = 14.4
+        for ($row = 0; $row -lt 3; $row++) {
+            for ($col = 0; $col -lt 3; $col++) {
+                $x = 29 + 21 * $col - $cell / 2
+                $y = 24 + 21 * $row - $cell / 2
+                $colors = $ice
+                if (($row -eq 0 -and $col -eq 1) -or ($row -eq 1 -and $col -eq 0)) { $colors = $blue }
+                if ($row -eq 2 -and $col -eq 2) { $colors = $cyan }
+                Fill-IconPath $g (New-RoundedPath $x $y $cell $cell 4) $colors
+            }
         }
     }
-
-    # 底部 Dock 胶囊（半透明白底 + 三个彩色圆角应用方块）
-    $dockBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(236, 255, 255, 255))
-    $dock = New-RoundedPath 50 174 156 46 23
-    $g.FillPath($dockBrush, $dock)
-
-    $colors = @(
-        [System.Drawing.Color]::FromArgb(255, 0xFF, 0x5F, 0x57),
-        [System.Drawing.Color]::FromArgb(255, 0xFE, 0xBC, 0x2E),
-        [System.Drawing.Color]::FromArgb(255, 0x28, 0xC8, 0x40)
-    )
-    for ($i = 0; $i -lt 3; $i++) {
-        $ax = 72 + $i * 42
-        $appSq = New-RoundedPath $ax 183 28 28 8
-        $ab = New-Object System.Drawing.SolidBrush $colors[$i]
-        $g.FillPath($ab, $appSq)
-        $ab.Dispose()
-        $appSq.Dispose()
-    }
-
-    $barBrush.Dispose(); $gridBrush.Dispose(); $dockBrush.Dispose()
-    $board.Dispose(); $bar.Dispose(); $dock.Dispose(); $brush.Dispose()
     $g.Dispose()
-
     if ($size -ne $base) {
         $small = New-Object System.Drawing.Bitmap $size, $size
         $g2 = [System.Drawing.Graphics]::FromImage($small)
@@ -89,6 +114,8 @@ function New-IconPng([int]$size) {
     ,$ms.ToArray()
 }
 
+# 启动台在应用内按实际槽位缩放。
+[System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot '..\assets\launchpad.png'), (New-IconPng 256 -Launchpad))
 $sizes = @(16, 24, 32, 48, 64, 128, 256)
 $images = @()
 foreach ($s in $sizes) { $png = New-IconPng $s; $images += ,@($s, $png) }
