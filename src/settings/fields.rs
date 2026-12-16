@@ -102,7 +102,7 @@ const CLOCK: Options = &[
     ("12h:mm", "12小时"),
 ];
 const TRIGGER_EDGE_OPTS: Options = &[("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("8", "8 px"), ("10", "10 px")];
-const SHOW_DELAY_OPTS: Options = &[("0", "立即"), ("40", "快"), ("80", "默认"), ("120", "慢")];
+const SHOW_DELAY_OPTS: Options = &[("0", "立即"), ("20", "快"), ("40", "默认"), ("80", "慢")];
 const HIDE_DELAY_OPTS: Options = &[("150", "快"), ("250", "默认"), ("500", "较慢"), ("800", "慢")];
 const BOTTOM_OFFSET_OPTS: Options = &[
     ("0", "贴底"),
@@ -557,6 +557,27 @@ mod tests {
         }
         Field::ColorSpeed.set_from(&mut config, &Config::default());
         assert_eq!(config.topbar.color_transition_ms, 100);
+    }
+
+    #[test]
+    fn dock_show_delay_preserves_the_selected_preset_across_upgrades() {
+        let mut cfg = Config::default();
+        for (idx, (old, new)) in [(0, 0), (40, 20), (80, 40), (120, 80)].into_iter().enumerate() {
+            Field::ShowDelay.set_choice(&mut cfg, idx);
+            assert_eq!(cfg.dock.show_delay_ms, new);
+            let legacy = serde_json::json!({"dock": {"show_delay_ms": old, "hide_delay_ms": 500}});
+            let upgraded = serde_json::from_value::<Config>(legacy).unwrap().normalized();
+            let saved = serde_json::to_string(&upgraded).unwrap();
+            let loaded = serde_json::from_str::<Config>(&saved).unwrap().normalized();
+            assert_eq!(loaded.dock.show_delay_ms, new);
+            assert_eq!(loaded.dock.hide_delay_ms, 500);
+            assert_eq!(Field::ShowDelay.get_choice(&loaded).unwrap().0, idx);
+        }
+        Field::ShowDelay.set_from(&mut cfg, &Config::default());
+        assert_eq!(cfg.dock.show_delay_ms, 40);
+        for (json, expected) in [(r#"{"dock":{}}"#, 40), (r#"{"dock":{"show_delay_ms":65}}"#, 65)] {
+            assert_eq!(serde_json::from_str::<Config>(json).unwrap().normalized().dock.show_delay_ms, expected);
+        }
     }
 
     #[test]
