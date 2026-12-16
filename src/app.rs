@@ -3336,19 +3336,21 @@ impl App {
             let mon = dock.monitor;
             let in_mon_x = pt.x >= mon.rect.left && pt.x < mon.rect.right;
             let (_, hidden_mode) = self.dock_state(i);
-            // 远程画面缩放后最后一行可能映射到上方数个物理像素。
-            // 只放宽轮询容差，透明触发窗仍按设置的像素数创建，不多拦截点击。
-            let edge_px = self.config.dock.trigger_edge_px.max(crate::win32::dp(4, mon.dpi));
+            let cap = dock.capsule_rect();
+            let sl = dock.win_rect.left + cap.left;
+            let sr = dock.win_rect.left + cap.right;
+            let over_capsule = pt.x >= sl && pt.x < sr;
+            // 远程端贴底时，200% 缩放的主屏实测落点距底部 14px。
+            // 仅在 Dock 正下方将轮询容差放至 8dp，侧边仍为 4dp，不扩大拦截点击的触发窗。
+            let tolerance = crate::win32::dp(if over_capsule { 8 } else { 4 }, mon.dpi);
+            let edge_px = self.config.dock.trigger_edge_px.max(tolerance);
             if hidden_mode && in_mon_x && pt.y >= mon.rect.bottom - edge_px && pt.y < mon.rect.bottom {
                 on_edge = true;
             }
             if dock.window_visible || (hidden_mode && ready) {
-                let cap = dock.capsule_rect();
-                let sl = dock.win_rect.left + cap.left;
-                let sr = dock.win_rect.left + cap.right;
                 let st = dock.win_rect.top + cap.top - crate::win32::dp(12, dock.dpi);
                 // 桥接到底部屏幕边缘，防止移过 bottom_offset 缝隙时 Dock 立刻缩回
-                if pt.x >= sl && pt.x < sr && pt.y >= st && pt.y < mon.rect.bottom {
+                if over_capsule && pt.y >= st && pt.y < mon.rect.bottom {
                     in_dock_zone = true;
                     reached_dock |= hidden_mode && ready;
                 }
@@ -8444,7 +8446,11 @@ mod tests {
             let y = mon.rect.bottom;
             let icon = POINT { x, y: y - crate::win32::dp(30, mon.dpi) };
             // 模拟远程缩放后落在触发窗上方，及移入图标时尚未推进第一帧。
-            let edge = POINT { x, y: y - crate::win32::dp(4, mon.dpi) };
+            let edge = POINT { x, y: y - crate::win32::dp(7, mon.dpi) };
+            app.sync_dock_pointer(POINT { x: mon.rect.left, y: edge.y });
+            assert!(app.edge_since.is_none());
+            app.sync_dock_pointer(POINT { x, y: y - crate::win32::dp(8, mon.dpi) - 1 });
+            assert!(app.edge_since.is_none());
             app.sync_dock_pointer(edge);
             assert!(app.edge_since.is_some());
             app.sync_dock_pointer(icon);
@@ -8508,7 +8514,8 @@ mod tests {
                     SendMessageW(trigger, windows::Win32::UI::Controls::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
                     assert!(app.dock_revealed);
                 } else {
-                    SetCursorPos(x, y - crate::win32::dp(4, mon.dpi)).unwrap();
+                    // 回放实际远程输入的纵向偏差，按本机缩放适配其他测试屏。
+                    SetCursorPos(x, y - crate::win32::dp(7, mon.dpi)).unwrap();
                     app.on_edge_timer();
                     std::thread::sleep(Duration::from_millis(25));
                 }
