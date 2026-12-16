@@ -1938,7 +1938,8 @@ impl App {
     /// 与显隐状态共用全屏、远控和手动开关判定，隐藏时及时归还工作区。
     fn sync_dock_work_area(&mut self, recheck: bool) {
         for i in 0..self.docks.len() {
-            let visible = self.dock_state(i).0;
+            // 启动台只临时遮住 Dock，保留常驻工作区，避免后台最大化窗口跳动。
+            let visible = self.dock_base_state(i).0;
             self.docks[i].sync_work_area(visible, recheck);
         }
     }
@@ -3114,7 +3115,24 @@ impl App {
 
     // ---------- Dock 显隐状态机 ----------
 
+    /// 按启动台实际所在屏幕判断，鼠标移到其他屏幕不会改变遮挡范围。
+    fn launchpad_covers_dock(&self, i: usize) -> bool {
+        let Some(lp) = self.launchpad.as_ref().filter(|lp| lp.visible) else { return false };
+        let Some(dock) = self.docks.get(i) else { return false };
+        crate::win32::monitor_of_window(lp.hwnd)
+            .is_some_and(|mon| mon.hmonitor == dock.monitor.hmonitor)
+    }
+
+    /// 启动台显示期间同时禁止 Dock 和边缘触发窗，避免刷新层级时重新浮出。
     fn dock_state(&self, i: usize) -> (bool, bool) {
+        if self.launchpad_covers_dock(i) {
+            return (false, false);
+        }
+        self.dock_base_state(i)
+    }
+
+    /// 按用户设置和前台窗口计算常规显隐及边缘唤起状态。
+    fn dock_base_state(&self, i: usize) -> (bool, bool) {
         let Some(dock) = self.docks.get(i) else { return (false, false) };
         let cfg = &self.config.dock;
         let mon = dock.monitor.hmonitor.0 as isize;
@@ -7331,6 +7349,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
         }
         WM_APP_LP_VISIBILITY => {
+            // 跳过被启动台遮住的下沉动画，下一帧直接隐藏窗口；关闭时按原模式恢复。
+            for i in 0..app.docks.len() {
+                if app.launchpad_covers_dock(i) {
+                    app.docks[i].show_t = 0.0;
+                }
+            }
+            app.ensure_frame();
             if wparam.0 == 0 {
                 app.flush_pending_update_popup();
             }
