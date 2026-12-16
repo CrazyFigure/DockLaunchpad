@@ -3319,7 +3319,16 @@ impl App {
             return;
         }
         let pt = cursor_pos();
-        let edge_px = self.config.dock.trigger_edge_px.max(4);
+        self.sync_dock_pointer(pt);
+        self.eval_window_preview(pt);
+    }
+
+    /// 触发窗离开与轮询共用同一份屏幕坐标。远程输入可能合并多次移动，
+    /// 在动画首帧之前就从底边跳到图标位置，先结算已满足的停留时间再清理触发。
+    fn sync_dock_pointer(&mut self, pt: POINT) {
+        let ready = self.edge_since.is_some_and(|t|
+            t.elapsed() >= Duration::from_millis(self.config.dock.show_delay_ms as u64));
+        let mut reached_dock = false;
         let mut on_edge = false;
         let mut in_dock_zone = self.context_menu.visible || self.status_panel.visible || self.window_preview.visible;
 
@@ -3327,17 +3336,21 @@ impl App {
             let mon = dock.monitor;
             let in_mon_x = pt.x >= mon.rect.left && pt.x < mon.rect.right;
             let (_, hidden_mode) = self.dock_state(i);
-            if hidden_mode && in_mon_x && pt.y >= mon.rect.bottom - edge_px && pt.y <= mon.rect.bottom {
+            // 远程画面缩放后最后一行可能映射到上方数个物理像素。
+            // 只放宽轮询容差，透明触发窗仍按设置的像素数创建，不多拦截点击。
+            let edge_px = self.config.dock.trigger_edge_px.max(crate::win32::dp(4, mon.dpi));
+            if hidden_mode && in_mon_x && pt.y >= mon.rect.bottom - edge_px && pt.y < mon.rect.bottom {
                 on_edge = true;
             }
-            if dock.window_visible {
+            if dock.window_visible || (hidden_mode && ready) {
                 let cap = dock.capsule_rect();
                 let sl = dock.win_rect.left + cap.left;
                 let sr = dock.win_rect.left + cap.right;
                 let st = dock.win_rect.top + cap.top - crate::win32::dp(12, dock.dpi);
                 // 桥接到底部屏幕边缘，防止移过 bottom_offset 缝隙时 Dock 立刻缩回
-                if pt.x >= sl && pt.x <= sr && pt.y >= st && pt.y <= mon.rect.bottom {
+                if pt.x >= sl && pt.x < sr && pt.y >= st && pt.y < mon.rect.bottom {
                     in_dock_zone = true;
+                    reached_dock |= hidden_mode && ready;
                 }
             }
         }
@@ -3349,8 +3362,13 @@ impl App {
             }
             self.hide_at = None;
             self.ensure_frame();
-        } else if self.edge_since.is_some() {
-            self.edge_since = None;
+        } else if self.edge_since.take().is_some() {
+            if reached_dock {
+                self.dock_revealed = true;
+            } else if self.dock_revealed && !in_dock_zone {
+                self.hide_at = Some(Instant::now());
+            }
+            self.ensure_frame();
         }
 
         if in_dock_zone {
@@ -3365,8 +3383,6 @@ impl App {
                 self.ensure_frame();
             }
         }
-
-        self.eval_window_preview(pt);
     }
 
     /// 在指定 Dock 槽位上方展开窗口缩略图浮窗；`pinned_by_click` 为 true 时不因鼠标移出而自动关闭。
@@ -5096,11 +5112,8 @@ impl App {
     }
 
     pub fn dock_edge_left(&mut self, _hwnd: HWND) {
-        self.edge_since = None;
-        if self.dock_revealed && !self.mouse_in_dock {
-            self.hide_at = Some(Instant::now());
-        }
-        self.ensure_frame();
+        // 隐藏触发窗也会产生 WM_MOUSELEAVE，实际光标可能仍在底边。
+        self.sync_dock_pointer(cursor_pos());
     }
 
     fn dock_drop_action_at(&self, dock_idx: usize, sx: i32, sy: i32, files: &[String]) -> DockDropAction {
@@ -8232,8 +8245,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clicking_multi_window_dock_entry_opens_preview_instead_of_context_menu() {
+    /// 隔离真实 Dock 窗口和临时配置，不修改正在运行的实例。
+    fn with_test_dock(check: impl FnOnce(&mut App)) {
         use crate::dock::items::{Entry, EntryList};
 
         let dir = tempfile::tempdir().unwrap();
@@ -8418,8 +8431,111 @@ mod tests {
             }
         }
         let mut guard = Cleanup(app);
-        let app = &mut guard.0;
+        check(&mut guard.0);
+    }
 
+    #[test]
+    fn dock_edge_accepts_delayed_departure_only_into_the_dock() {
+        with_test_dock(|app| {
+            app.config.dock.hide_mode = "auto".into();
+            app.config.dock.show_delay_ms = 40;
+            let mon = app.docks[0].monitor;
+            let x = mon.rect.left + mon.width() / 2;
+            let y = mon.rect.bottom;
+            let icon = POINT { x, y: y - crate::win32::dp(30, mon.dpi) };
+            // 模拟远程缩放后落在触发窗上方，及移入图标时尚未推进第一帧。
+            let edge = POINT { x, y: y - crate::win32::dp(4, mon.dpi) };
+            app.sync_dock_pointer(edge);
+            assert!(app.edge_since.is_some());
+            app.sync_dock_pointer(icon);
+            assert!(!app.dock_revealed && app.edge_since.is_none());
+            app.edge_since = Some(Instant::now() - Duration::from_millis(45));
+            app.sync_dock_pointer(POINT { x, y: mon.rect.top + 10 });
+            assert!(!app.dock_revealed && app.edge_since.is_none());
+            app.edge_since = Some(Instant::now() - Duration::from_millis(45));
+            app.sync_dock_pointer(icon);
+            app.eval_reveal();
+            assert!(app.dock_revealed && app.mouse_in_dock);
+            app.sync_dock_pointer(POINT { x, y: mon.rect.top + 10 });
+            assert!(app.hide_at.is_some());
+            app.hide_at = Some(Instant::now() - Duration::from_secs(1));
+            app.eval_reveal();
+            assert!(!app.dock_revealed);
+            app.snap.fullscreen = true;
+            app.sync_dock_pointer(edge);
+            assert!(app.edge_since.is_none());
+        });
+    }
+
+    /// 实际移动系统光标，覆盖合并移动、边缘轮询、动画完成及重复唤出。
+    #[test]
+    #[ignore]
+    fn native_dock_edge_repeated_reveal() {
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        struct Restore(POINT);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe { let _ = SetCursorPos(self.0.x, self.0.y); }
+            }
+        }
+        let _restore = Restore(cursor_pos());
+        with_test_dock(|app| unsafe {
+            app.config.dock.hide_mode = "auto".into();
+            app.config.dock.show_delay_ms = 20;
+            let mon = app.docks[0].monitor;
+            let x = mon.rect.left + mon.width() / 2;
+            let y = mon.rect.bottom;
+            let trigger = app.docks[0].hwnd_trigger;
+            let overlay = app.docks[0].hwnd_overlay;
+            // 测试窗口由独立夹具创建，临时绑定 App，直接经过正式窗口过程。
+            struct Bind(HWND, isize);
+            impl Drop for Bind {
+                fn drop(&mut self) {
+                    unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, self.1); }
+                }
+            }
+            let _bind = Bind(trigger, SetWindowLongPtrW(trigger, GWLP_USERDATA, app as *mut App as isize));
+            app.on_frame();
+            for round in 0..6 {
+                assert!(IsWindowVisible(trigger).as_bool());
+                if round % 2 == 0 {
+                    // 故意把第一次帧回调排在离开消息之后。
+                    SetCursorPos(x, y - 1).unwrap();
+                    SendMessageW(trigger, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+                    assert!(app.edge_since.is_some());
+                    std::thread::sleep(Duration::from_millis(25));
+                    SetCursorPos(x, y - crate::win32::dp(30, mon.dpi)).unwrap();
+                    SendMessageW(trigger, windows::Win32::UI::Controls::WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+                    assert!(app.dock_revealed);
+                } else {
+                    SetCursorPos(x, y - crate::win32::dp(4, mon.dpi)).unwrap();
+                    app.on_edge_timer();
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    app.on_frame();
+                }
+                assert!(IsWindowVisible(overlay).as_bool());
+                assert_eq!(crate::win32::window_rect(overlay), Some(app.docks[0].win_rect));
+                SetCursorPos(x, mon.rect.top + mon.height()/2).unwrap();
+                app.on_edge_timer();
+                std::thread::sleep(Duration::from_millis(260));
+                for _ in 0..13 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    app.on_frame();
+                }
+                assert!(!IsWindowVisible(overlay).as_bool());
+            }
+        });
+    }
+
+    #[test]
+    fn clicking_multi_window_dock_entry_opens_preview_instead_of_context_menu() {
+        with_test_dock(check_multi_window_click);
+    }
+
+    fn check_multi_window_click(app: &mut App) {
         let cap = app.docks[0].capsule_rect();
         let slot1 = app.docks[0].layout.slots[1];
         let sx = cap.left as f32 + slot1.center_x;
