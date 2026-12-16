@@ -374,7 +374,7 @@ fn commit_and_close(dlg: &mut Dlg, app: &mut Launchpad) {
         let targets: Vec<String> = dlg.pending.iter().map(|e| e.target.to_lowercase()).collect();
         for e in &app.scan.entries {
             if targets.contains(&e.target.to_lowercase()) {
-                app.settings.app_overrides.insert(e.id.clone(), true);
+                e.set_visibility(&mut app.settings, Some(true));
             }
         }
         app.save_settings();

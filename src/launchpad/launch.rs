@@ -841,6 +841,7 @@ mod tests {
             aliases: aliases.into_iter().map(str::to_string).collect(),
             icon_key: String::new(),
             folder_id: String::new(),
+            secondary: false,
             folder_name: String::new(),
         }
     }

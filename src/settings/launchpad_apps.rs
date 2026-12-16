@@ -584,24 +584,11 @@ impl LpAppsState {
         self.rebuild_tree();
     }
 
-    fn entry_checked(&self, cfg: &LaunchpadCfg, g: &FolderGroup, e: &AppEntry) -> bool {
-        if g.is_manual {
-            return true;
-        }
-        if let Some(&v) = cfg.app_overrides.get(&e.id) {
-            return v;
-        }
-        if let Some(&v) = cfg.folder_overrides.get(&g.id) {
-            return v;
-        }
-        g.default_on
-    }
-
     fn folder_check_state(&self, cfg: &LaunchpadCfg, g: &FolderGroup) -> CheckState {
         if g.is_manual || g.entries.is_empty() {
             return if g.default_on { CheckState::Checked } else { CheckState::Unchecked };
         }
-        let on = g.entries.iter().filter(|e| self.entry_checked(cfg, g, e)).count();
+        let on = g.entries.iter().filter(|e| catalog::is_entry_visible(e, cfg)).count();
         if on == 0 {
             CheckState::Unchecked
         } else if on == g.entries.len() {
@@ -620,7 +607,7 @@ impl LpAppsState {
         for g in &cat.subfolders {
             for e in &g.entries {
                 total += 1;
-                if self.entry_checked(cfg, g, e) {
+                if catalog::is_entry_visible(e, cfg) {
                     on += 1;
                 }
             }
@@ -883,7 +870,7 @@ impl LpAppsState {
                         for g in &cat.subfolders {
                             app.config.launchpad.folder_overrides.insert(g.id.clone(), next);
                             for e in &g.entries {
-                                app.config.launchpad.app_overrides.remove(&e.id);
+                                e.set_visibility(&mut app.config.launchpad, None);
                             }
                         }
                         changed = true;
@@ -913,7 +900,7 @@ impl LpAppsState {
                         for g in &cat.subfolders {
                             app.config.launchpad.folder_overrides.insert(g.id.clone(), next);
                             for e in &g.entries {
-                                app.config.launchpad.app_overrides.remove(&e.id);
+                                e.set_visibility(&mut app.config.launchpad, None);
                             }
                         }
                         changed = true;
@@ -937,7 +924,7 @@ impl LpAppsState {
                             let next = self.folder_check_state(&app.config.launchpad, &g) != CheckState::Checked;
                             app.config.launchpad.folder_overrides.insert(g.id.clone(), next);
                             for e in &g.entries {
-                                app.config.launchpad.app_overrides.remove(&e.id);
+                                e.set_visibility(&mut app.config.launchpad, None);
                             }
                             changed = true;
                         }
@@ -950,8 +937,8 @@ impl LpAppsState {
                         if let Some(g) = self.categories.get(self.selected_cat).and_then(|c| c.subfolders.get(sub_idx)) {
                             if !g.is_manual {
                                 if let Some(e) = g.entries.get(entry_idx) {
-                                    let cur = self.entry_checked(&app.config.launchpad, g, e);
-                                    app.config.launchpad.app_overrides.insert(e.id.clone(), !cur);
+                                    let cur = catalog::is_entry_visible(e, &app.config.launchpad);
+                                    e.set_visibility(&mut app.config.launchpad, Some(!cur));
                                     changed = true;
                                 }
                             }
@@ -961,7 +948,7 @@ impl LpAppsState {
                         if let Some(it) = self.checked_items.get(checked_idx) {
                             if !it.is_manual {
                                 let cur = catalog::is_entry_visible(&it.entry, &app.config.launchpad);
-                                app.config.launchpad.app_overrides.insert(it.entry.id.clone(), !cur);
+                                it.entry.set_visibility(&mut app.config.launchpad, Some(!cur));
                                 changed = true;
                             }
                         }
@@ -1255,7 +1242,7 @@ impl LpAppsState {
                             sf.fill_rrect(&row, 7.0 * scale, pal.card_hover);
                         }
                         let mut icon_left = if *indented { cb.left } else { row.left + px(10.0) };
-                        let on = self.entry_checked(lp_cfg, g, e);
+                        let on = catalog::is_entry_visible(e, lp_cfg);
                         if !g.is_manual {
                             let cbox = if *indented {
                                 cb

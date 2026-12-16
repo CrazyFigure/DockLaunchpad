@@ -58,9 +58,32 @@ pub struct AppEntry {
     /// 所属文件夹展示名称
     #[serde(default)]
     pub folder_name: String,
+    /// 自动识别的附属入口仍可在图标管理中单独启用。
+    #[serde(default)]
+    pub secondary: bool,
 }
 
 impl AppEntry {
+    /// 快捷方式自身路径通常跨版本不变，目标程序和参数仍用原 ID 启动和分组。
+    fn visibility_key(&self) -> String {
+        if matches!(self.source, Source::UserMenu | Source::CommonMenu) {
+            format!("lnkfile:{}", self.target.to_lowercase())
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// 单项选择与整组重置共用此入口，同时清除旧版按目标记录的选择。
+    pub fn set_visibility(&self, cfg: &mut LaunchpadCfg, value: Option<bool>) {
+        cfg.app_overrides.remove(&self.id);
+        let key = self.visibility_key();
+        if let Some(on) = value {
+            cfg.app_overrides.insert(key, on);
+        } else {
+            cfg.app_overrides.remove(&key);
+        }
+    }
+
     pub fn manual_from_path(path: &Path) -> AppEntry {
         let target = path.to_string_lossy().to_string();
         let name = path
@@ -84,6 +107,7 @@ impl AppEntry {
             aliases: vec![],
             icon_key: target,
             folder_id: "manual".into(),
+            secondary: false,
             folder_name: "手动添加".into(),
         }
     }
@@ -296,19 +320,36 @@ pub fn resolve_folder(entry: &AppEntry) -> (String, String) {
     }
 }
 
+/// 趁旧缓存仍有目标与快捷方式的对应关系迁移选择，已有新键时尊重新选择。
+pub fn migrate_menu_choices(entries: &[AppEntry], cfg: &mut LaunchpadCfg) -> bool {
+    let mut changed = false;
+    for e in entries {
+        if e.id.starts_with("lnk:") {
+            if let Some(on) = cfg.app_overrides.remove(&e.id) {
+                cfg.app_overrides.entry(e.visibility_key()).or_insert(on);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// 判断单个条目在当前用户配置下是否应该在启动台展示。
 pub fn is_entry_visible(entry: &AppEntry, settings: &LaunchpadCfg) -> bool {
     if entry.source == Source::Manual {
         return true;
     }
-    if let Some(&v) = settings.app_overrides.get(&entry.id) {
+    // 兼容旧版保存的目标路径与参数。
+    if let Some(&v) = settings.app_overrides.get(&entry.visibility_key())
+        .or_else(|| settings.app_overrides.get(&entry.id))
+    {
         return v;
     }
     let (fid, fname) = resolve_folder(entry);
     if let Some(&v) = settings.folder_overrides.get(&fid) {
         return v;
     }
-    is_folder_default_enabled(&fid, &fname)
+    !entry.secondary && is_folder_default_enabled(&fid, &fname)
 }
 
 // ---------- 快捷方式 ----------
@@ -452,6 +493,7 @@ fn scan_start_menu(root: &Path, skip: &[PathBuf], source: Source, out: &mut Scan
                 aliases,
                 icon_key: lp,
                 folder_id,
+                secondary: false,
                 folder_name,
             },
         );
@@ -530,6 +572,7 @@ fn scan_apps_folder(out: &mut ScanResult) {
                         aliases: vec![aumid.to_lowercase()],
                         icon_key: target,
                         folder_id: fid.into(),
+                        secondary: false,
                         folder_name: fname.into(),
                     },
                 );
@@ -627,6 +670,7 @@ fn scan_app_paths(known_targets: &mut Vec<String>, out: &mut ScanResult) {
                     aliases: vec![exe_name.to_lowercase()],
                     icon_key: path,
                     folder_id: "app_paths".into(),
+                    secondary: false,
                     folder_name: "注册表 App Paths".into(),
                 },
             );
@@ -709,6 +753,56 @@ pub fn detect_expired(scan_entries: &[AppEntry], manual_entries: &[AppEntry]) ->
     out
 }
 
+/// 只在同一开始菜单分组和安装目录内识别主入口，避免合并同厂商的独立产品。
+pub fn prepare_menu_entries(entries: &mut Vec<AppEntry>) {
+    use std::collections::HashMap;
+
+    // 安装器保留的应急恢复命令不属于可启动应用。
+    entries.retain(|e| {
+        !matches!(e.source, Source::UserMenu | Source::CommonMenu)
+            || !e.args.trim().eq_ignore_ascii_case("--restore-taskbar")
+    });
+
+    let mut groups = HashMap::new();
+    for (idx, e) in entries.iter_mut().enumerate() {
+        e.secondary = false;
+        if !matches!(e.source, Source::UserMenu | Source::CommonMenu) {
+            continue;
+        }
+        // 扫描时第一个别名是小写目标路径。跳过空目标、脚本和系统命令别名。
+        let Some(exe) = e.aliases.first().and_then(|s| s.strip_suffix(".exe")) else {
+            continue;
+        };
+        let Some((dir, stem)) = exe.rsplit_once('\\') else { continue };
+        groups.entry((e.folder_id.clone(), dir.to_owned()))
+            .or_insert_with(Vec::new)
+            .push((idx, stem.to_owned()));
+    }
+
+    for group in groups.values().filter(|g| g.len() > 1) {
+        for (idx, stem) in group {
+            let item = &entries[*idx];
+            let secondary = group.iter().any(|(other, main_stem)| {
+                let main = &entries[*other];
+                if stem == main_stem {
+                    // 同程序多参数时优先无参入口，其次选与菜单文件夹同名的入口。
+                    return !item.args.is_empty()
+                        && (main.args.is_empty()
+                            || (main.folder_id.starts_with("menu:")
+                                && main.name == main.folder_name
+                                && item.name != main.name));
+                }
+                // 独立搜索程序必须同时匹配应用名称、程序名与搜索后缀。
+                item.name.strip_prefix(&main.name).is_some_and(|suffix| {
+                    matches!(suffix.trim(), "搜索" | "Search")
+                        && stem.strip_prefix(main_stem).is_some_and(|s| s == "search")
+                })
+            });
+            entries[*idx].secondary = secondary;
+        }
+    }
+}
+
 /// 执行一次完整扫描（应在短时工作进程 `--worker-lp-scan` 中运行以保持主进程低内存）。
 pub fn scan() -> ScanResult {
     let mut out = ScanResult::default();
@@ -753,6 +847,7 @@ pub fn scan() -> ScanResult {
         .collect();
     scan_app_paths(&mut known_targets, &mut out);
 
+    prepare_menu_entries(&mut out.entries);
     out.entries.sort_by(|a, b| cmp_names(&a.name, &b.name));
     if need_uninit {
         unsafe { CoUninitialize() };
@@ -776,6 +871,61 @@ pub fn worker_scan_to_file(out_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 模拟同一菜单目录下带不同参数的快捷方式。
+    fn shortcut(name: &str, exe: &str, args: &str) -> AppEntry {
+        let mut e = AppEntry::manual_from_path(Path::new(&format!("{name}.lnk")));
+        e.id = format!("lnk:{exe}|{args}");
+        e.source = Source::CommonMenu;
+        e.aliases = vec![exe.into()];
+        e.args = args.into();
+        e.folder_id = "menu:输入法".into();
+        e.folder_name = "输入法".into();
+        e
+    }
+
+    #[test]
+    fn menu_defaults_keep_primary_and_independent_products() {
+        let exe = r"c:\app\ime.exe";
+        let mut entries = vec![
+            shortcut("录音", exe, "-record"),
+            shortcut("输入法", exe, "-settings"),
+            shortcut("工具 搜索", r"c:\app\toolsearch.exe", ""),
+            shortcut("工具", r"c:\app\tool.exe", ""),
+            shortcut("其他产品", r"c:\app\other.exe", ""),
+            shortcut("恢复", exe, "--restore-taskbar"),
+        ];
+        prepare_menu_entries(&mut entries);
+        let mut cfg = LaunchpadCfg::default();
+        let (_, apps) = super::super::build_grid_view(&entries, &cfg);
+        let names: Vec<_> = apps.iter().map(|a| a.entry.name.as_str()).collect();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(names.len(), 3);
+        for name in ["输入法", "工具", "其他产品"] {
+            assert!(names.contains(&name));
+        }
+        entries[0].set_visibility(&mut cfg, Some(true));
+        assert!(is_entry_visible(&entries[0], &cfg));
+        entries[0].set_visibility(&mut cfg, None);
+        assert!(!is_entry_visible(&entries[0], &cfg));
+        cfg.folder_overrides.insert(entries[0].folder_id.clone(), true);
+        assert!(is_entry_visible(&entries[0], &cfg));
+    }
+
+    #[test]
+    fn menu_choices_survive_version_and_argument_changes() {
+        let old = shortcut("工具", r"c:\app\1.0\tool.exe", "-old");
+        let new = shortcut("工具", r"c:\app\2.0\tool.exe", "-new");
+        let mut cfg = LaunchpadCfg::default();
+        cfg.app_overrides.insert(old.id.clone(), false);
+        assert!(migrate_menu_choices(std::slice::from_ref(&old), &mut cfg));
+        assert!(!is_entry_visible(&new, &cfg));
+        new.set_visibility(&mut cfg, Some(true));
+        assert!(is_entry_visible(&old, &cfg));
+        new.set_visibility(&mut cfg, Some(false));
+        assert!(!is_entry_visible(&old, &cfg));
+        assert_eq!(cfg.app_overrides.len(), 1);
+    }
 
     #[test]
     fn filters_uninstall_and_helpers() {

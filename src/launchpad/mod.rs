@@ -178,6 +178,7 @@ fn entry_meta_eq(a: &AppEntry, b: &AppEntry) -> bool {
         && a.icon_key == b.icon_key
         && a.folder_id == b.folder_id
         && a.folder_name == b.folder_name
+        && a.secondary == b.secondary
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -798,7 +799,7 @@ impl Launchpad {
         cfg: &LaunchpadCfg,
         gestures: &GesturesCfg,
     ) -> Result<Box<Launchpad>, String> {
-        let scan = match store.load_launchpad_catalog() {
+        let mut scan = match store.load_launchpad_catalog() {
             Some(c) => ScanResult {
                 entries: c.entries,
                 errors: Vec::new(),
@@ -806,6 +807,8 @@ impl Launchpad {
             },
             None => ScanResult::default(),
         };
+        // 旧缓存也应用当前规则，避免首次扫描完成前短暂显示辅助入口。
+        catalog::prepare_menu_entries(&mut scan.entries);
         let mut renderer = Renderer::new().map_err(|e| format!("渲染器初始化失败: {}", error_string(e)))?;
         let wp_cache = store.wallpaper_cache_path();
         if wp_cache.exists() {
@@ -967,6 +970,9 @@ impl Launchpad {
 
     /// 窗口创建完成后调用：图标与扫描调度、手势线程、事件监听线程。
     pub fn post_init(&mut self) {
+        if catalog::migrate_menu_choices(&self.scan.entries, &mut self.settings) {
+            self.save_settings();
+        }
         self.icons = Some(IconWorker::start(self.hwnd, self.store.launchpad_icons_dir()));
         gesture::set_threshold(self.gestures.threshold);
         self.gesture = gesture::start(self.hwnd);
@@ -1520,6 +1526,10 @@ impl Launchpad {
         self.scanning = false;
         let usable = !r.entries.is_empty() || self.scan.entries.is_empty();
         if usable {
+            // 没有本地缓存时，在首次匹配旧目标的扫描中补迁移。
+            if catalog::migrate_menu_choices(&r.entries, &mut self.settings) {
+                self.save_settings();
+            }
             self.last_scan_time_text = local_hms();
             self.last_scan_kind = Some(kind);
         }
@@ -2257,7 +2267,7 @@ impl Launchpad {
         if entry.source == Source::Manual {
             self.settings.manual.retain(|m| m.id != id);
         } else {
-            self.settings.app_overrides.insert(id.clone(), false);
+            entry.set_visibility(&mut self.settings, Some(false));
         }
         self.settings.remove_app_from_folders(&id);
         self.save_settings();
@@ -2279,6 +2289,7 @@ impl Launchpad {
             aliases: Vec::new(),
             icon_key: String::new(),
             folder_id: String::new(),
+            secondary: false,
             folder_name: String::new(),
         };
         self.dispatch_entry_launch(explorer_entry);
@@ -4130,6 +4141,7 @@ mod tests {
             aliases: Vec::new(),
             icon_key: String::new(),
             folder_id: "apps_store".into(),
+            secondary: false,
             folder_name: "Microsoft Store 与常用应用".into(),
         }
     }

@@ -427,7 +427,7 @@ pub struct LaunchpadCfg {
     /// 文件夹级展示开关覆盖（folder_id -> 是否显示）
     #[serde(default)]
     pub folder_overrides: HashMap<String, bool>,
-    /// 单应用级展示开关覆盖（entry_id -> 是否显示，优先级高于文件夹级设置）
+    /// 单应用展示开关优先于文件夹设置，开始菜单用快捷方式路径键，其他来源用条目 ID。
     #[serde(default)]
     pub app_overrides: HashMap<String, bool>,
     /// 用户手动添加的条目
