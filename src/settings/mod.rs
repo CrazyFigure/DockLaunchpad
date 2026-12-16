@@ -1983,7 +1983,10 @@ impl Dlg {
                 app.set_dock_items(di);
             }
             Hit::DockReset => {
-                app.set_dock_items(items::seed_items());
+                // 重置本地列表也要保留系统基线，避免下次启动误判为首次升级。
+                let mut defaults = items::seed_items();
+                defaults.taskbar_snapshot.clone_from(&app.dock_items.taskbar_snapshot);
+                app.set_dock_items(defaults);
                 self.dock_sel = 0;
                 self.dock_scroll = 0;
             }

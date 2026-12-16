@@ -88,7 +88,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(PathBuf::from)
 }
 
-/// 首次运行种子固定项：文件管理器与已安装的常见浏览器、编辑器。
+/// 首次运行种子固定项：文件管理器与已安装的编辑器，浏览器仅从系统固定项继承。
 pub fn seed_items() -> DockItems {
     let mut items = DockItems::default();
     let mut order = 0u32;
@@ -99,25 +99,7 @@ pub fn seed_items() -> DockItems {
         items.items.push(it);
     };
     push("app", "C:\\Windows\\explorer.exe", crate::win32::FILE_MANAGER_NAME, &mut items);
-    let candidates: [(PathBuf, &str); 5] = [
-        (
-            env_path("ProgramFiles(x86)")
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
-                .join(r"Microsoft\Edge\Application\msedge.exe"),
-            "Microsoft Edge",
-        ),
-        (
-            env_path("ProgramFiles")
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-                .join(r"Google\Chrome\Application\chrome.exe"),
-            "Google Chrome",
-        ),
-        (
-            env_path("LocalAppData")
-                .unwrap_or_else(|| PathBuf::from(""))
-                .join(r"Google\Chrome\Application\chrome.exe"),
-            "Google Chrome",
-        ),
+    let candidates: [(PathBuf, &str); 2] = [
         (
             env_path("LocalAppData")
                 .unwrap_or_else(|| PathBuf::from(""))

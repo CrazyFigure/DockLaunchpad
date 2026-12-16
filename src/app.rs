@@ -1241,6 +1241,11 @@ pub fn run(launch: StartupLaunch) -> i32 {
         config.general.startup_initialized = true;
         let _ = store.save_config(&config);
     }
+    // 先撤销上次异常退出遗留的临时提升，避免把它当成用户修改。
+    crate::topbar::tray_registry::recover_stale_promotions(&store, std::process::id());
+    if config.topbar.enabled && crate::system_pins::sync_tray(&mut config.topbar) {
+        let _ = store.save_config(&config);
+    }
     // 托盘首屏不等开始菜单与商店应用枚举。索引就绪前保留磁盘标签，避免将临时名称写回。
     let mut dock_items = if config.topbar.enabled && !config.topbar.pinned_tray_keys.is_empty()
         && monitor::prepare_shortcut_index(hwnd)
@@ -1249,13 +1254,15 @@ pub fn run(launch: StartupLaunch) -> i32 {
     } else {
         store.load_dock_items()
     };
-    if !store.dock_items_path().exists() {
+    let first_run = !store.dock_items_path().exists();
+    if first_run && dock_items.items.is_empty() && dock_items.taskbar_snapshot.is_none() {
         dock_items = items::seed_items();
+    }
+    if crate::system_pins::sync_dock(&mut dock_items) || first_run {
         let _ = store.save_dock_items(&dock_items);
     }
     let mut taskbar = TaskbarController::new(Store::open());
     taskbar.recover_previous(std::process::id());
-    crate::topbar::tray_registry::recover_stale_promotions(&store, std::process::id());
     monitor::refresh();
     let icon_worker = IconWorker::start(hwnd, store.icons_dir());
     let app = Box::new(App {

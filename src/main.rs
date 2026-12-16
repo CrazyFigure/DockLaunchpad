@@ -28,6 +28,7 @@ mod remote;
 mod remote_apps;
 mod settings;
 mod startup;
+mod system_pins;
 mod taskbar;
 mod topbar;
 mod touchpad;

@@ -210,7 +210,28 @@ fn dword(key: HKEY, child: PCWSTR, value: PCWSTR) -> Option<u32> {
     Some(data)
 }
 
-fn binary(key: HKEY, child: PCWSTR, value: PCWSTR, limit: u32) -> Option<Vec<u8>> {
+/// 只比较系统持久化的常显设置。应用临时退出不算取消固定，布局层只显示实时存在的项。
+pub(crate) fn promoted_keys() -> Option<Vec<String>> {
+    let key = settings()?;
+    let bytes = binary(key.0, PCWSTR::null(), w!("UIOrderList"), MAX_SETTINGS * 8)?;
+    if bytes.len() % 8 != 0 {
+        return None;
+    }
+    let mut pins = Vec::new();
+    for chunk in bytes.chunks_exact(8) {
+        let id = u64::from_le_bytes(chunk.try_into().ok()?);
+        let child = crate::win32::wide(&id.to_string());
+        if dword(key.0, PCWSTR(child.as_ptr()), w!("IsPromoted")) == Some(1) {
+            let pin = format!("tray:{id}");
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+        }
+    }
+    Some(pins)
+}
+
+pub(crate) fn binary(key: HKEY, child: PCWSTR, value: PCWSTR, limit: u32) -> Option<Vec<u8>> {
     let mut size = 0;
     unsafe {
         RegGetValueW(

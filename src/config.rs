@@ -311,6 +311,8 @@ pub struct TopbarCfg {
     pub brightness_status_migrated: bool,
     pub brightness_mode: BrightnessMode,
     pub pinned_tray_keys: Vec<String>,
+    /// 上次启动时系统常显托盘项的顺序，独立于用户在顶部栏的编辑。
+    pub system_tray_snapshot: Option<Vec<String>>,
     pub fullscreen_yield: bool,
     /// 托盘提醒（闪烁）总开关。
     #[serde(default = "default_true")]
@@ -345,6 +347,7 @@ impl Default for TopbarCfg {
             brightness_status_migrated: false,
             brightness_mode: BrightnessMode::default(),
             pinned_tray_keys: Vec::new(),
+            system_tray_snapshot: None,
             fullscreen_yield: true,
             tray_attention: true,
             tray_attention_safety_secs: default_attention_safety_secs(),
@@ -830,6 +833,9 @@ pub struct DockItem {
 pub struct DockItems {
     #[serde(default)]
     pub items: Vec<DockItem>,
+    /// None 表示尚未继承，空数组表示系统确实没有固定项。
+    #[serde(default)]
+    pub taskbar_snapshot: Option<Vec<String>>,
 }
 
 impl DockItems {
