@@ -3274,7 +3274,7 @@ impl Launchpad {
                     if g == Gesture::UpDown {
                         self.toggle();
                     } else {
-                        gesture::perform_async(g, self.gestures.swap_lr);
+                        gesture::perform_async(g, self.gestures.swap_lr, lparam.0);
                     }
                 }
                 LRESULT(0)

@@ -1,40 +1,59 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
 use crate::{monitor, win32};
+use std::collections::HashMap;
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 快速连划只保留一个待执行动作，避免用户停止后仍连续切换。
-pub(super) fn request(next: bool) {
-    static TX: OnceLock<mpsc::SyncSender<bool>> = OnceLock::new();
+pub(super) fn request(screen: isize, next: bool) {
+    static TX: OnceLock<mpsc::SyncSender<(isize, bool)>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
         let _ = std::thread::Builder::new()
             .name("gesture-switch".into())
             .spawn(move || {
-                let mut order = Vec::new();
-                while let Ok(next) = rx.recv() {
-                    switch(&mut order, next);
+                let mut orders = HashMap::new();
+                while let Ok((screen, next)) = rx.recv() {
+                    switch(&mut orders, screen, next);
                 }
             });
         tx
     });
-    let _ = tx.try_send(next);
+    let _ = tx.try_send((screen, next));
 }
 
-/// 按 Z 序为每个程序选取最靠前的普通窗口，跳过其他桌面、工具窗和最小化窗口。
+/// 屏幕归属按窗口与屏幕的最大重叠面积判断，最小化窗口使用还原前的位置。
+fn on_screen(hwnd: HWND, screen: isize) -> bool {
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as isize == screen }
+}
+
+struct Scan {
+    screen: isize,
+    apps: Vec<(String, HWND)>,
+}
+
+/// 先按屏幕筛选再合并同一应用，避免另一个屏幕上的同程序窗口抢占名额。
 unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+    let scan = &mut *(data.0 as *mut Scan);
     if IsWindowVisible(hwnd).as_bool()
-        && !IsIconic(hwnd).as_bool()
+        && on_screen(hwnd, scan.screen)
         && monitor::is_restorable_app_window(hwnd)
     {
-        let apps = &mut *(data.0 as *mut Vec<(String, HWND)>);
         let (_, exe, _) = monitor::resolve_window_process(hwnd);
-        if !exe.is_empty() && !apps.iter().any(|(key, _)| *key == exe) {
-            apps.push((exe, hwnd));
+        if !exe.is_empty() {
+            if let Some((_, existing)) = scan.apps.iter_mut().find(|(key, _)| *key == exe) {
+                // 同一程序有多个窗口时优先选已展开且 Z 序靠前的窗口。
+                if IsIconic(*existing).as_bool() && !IsIconic(hwnd).as_bool() {
+                    *existing = hwnd;
+                }
+            } else {
+                scan.apps.push((exe, hwnd));
+            }
         }
     }
     true.into()
@@ -64,30 +83,58 @@ fn choose(
 }
 
 /// 在动画末帧交接焦点。用户中途切走或目标关闭时，取消此次置前。
-fn switch(order: &mut Vec<String>, next: bool) {
+fn switch(orders: &mut HashMap<isize, Vec<String>>, screen: isize, next: bool) {
+    // 热插拔后丢弃已移除屏幕的历史，不将排队中的手势转给主屏。
+    let monitors = win32::all_monitors();
+    let connected = |id| monitors.iter().any(|m| m.hmonitor.0 as isize == id);
+    orders.retain(|id, _| connected(*id));
+    if !connected(screen) {
+        return;
+    }
+    let order = orders.entry(screen).or_default();
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
             return;
         }
         let owner = GetAncestor(fg, GA_ROOTOWNER);
-        let mut apps = Vec::<(String, HWND)>::new();
-        if EnumWindows(Some(collect), LPARAM(&mut apps as *mut _ as isize)).is_err() {
+        let mut scan = Scan {
+            screen,
+            apps: Vec::new(),
+        };
+        if EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)).is_err() {
             return;
         }
-        let current = monitor::resolve_window_process(owner).1;
-        let Some(target) = choose(order, &apps, &current, next) else {
+        // 焦点可能留在另一屏。此时从本屏最上方的普通窗口继续，不借用别屏的同名应用。
+        let apps = &scan.apps;
+        let active = apps
+            .iter()
+            .find(|(_, h)| *h == owner)
+            .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()));
+        let current = active.map_or("", |(exe, _)| exe.as_str());
+        let Some(target) = choose(order, apps, current, next) else {
             return;
         };
-        if target == owner || GetForegroundWindow() != fg {
+        if target == owner || GetForegroundWindow() != fg || !on_screen(target, screen) {
             return;
         }
-        // DWM 不可用时只做原生激活，绝不误发虚拟桌面快捷键。
-        let overlay =
-            Slide::new(owner, target).and_then(|slide| slide.play(next, fg).then_some(slide));
+        // 最小化窗口没有可靠的实时画面，交给系统按原始大小还原，再复核焦点。
+        let overlay = if IsIconic(target).as_bool() {
+            if crate::dock::items::activate_window(target, false) {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while IsIconic(target).as_bool() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None
+        } else {
+            let old = active.map_or(HWND::default(), |(_, hwnd)| *hwnd);
+            Slide::new(old, target).and_then(|slide| slide.play(next, fg).then_some(slide))
+        };
         if GetForegroundWindow() == fg
             && IsWindowVisible(target).as_bool()
             && !IsIconic(target).as_bool()
+            && on_screen(target, screen)
             && monitor::is_restorable_app_window(target)
         {
             crate::dock::items::activate_visible_window(target);
@@ -292,6 +339,36 @@ mod tests {
         assert_eq!(pick(&mut order, &[1, 3, 2], "1", false), Some(3));
         assert_eq!(pick(&mut order, &[3, 1, 4], "3", false), Some(1));
         assert_eq!(pick(&mut order, &[1, 3, 4], "1", false), Some(4));
+    }
+
+    /// 模拟实际激活后的 Z 序变化，两个屏幕共享部分程序，但各有独立窗口和顺序。
+    #[test]
+    fn consecutive_swipes_wrap_and_retrace_each_screen() {
+        let mut orders = HashMap::<usize, Vec<String>>::new();
+        let mut screens = [vec![1, 2, 3, 4], vec![3, 1, 5]];
+        for next in [true, false] {
+            for step in 0..12 {
+                for (screen, ids) in screens.iter_mut().enumerate() {
+                    let apps = ids
+                        .iter()
+                        .map(|id| (id.to_string(), HWND((screen * 10 + id) as _)))
+                        .collect::<Vec<_>>();
+                    let target =
+                        choose(orders.entry(screen).or_default(), &apps, &apps[0].0, next).unwrap();
+                    let initial: &[usize] = if screen == 0 {
+                        &[1, 2, 3, 4]
+                    } else {
+                        &[3, 1, 5]
+                    };
+                    let index = if next { step + 1 } else { 11 - step };
+                    let expected = initial[index % initial.len()];
+                    assert_eq!(target.0 as usize, screen * 10 + expected);
+                    // 置前后其余窗口相对顺序保持不变。
+                    let pos = ids.iter().position(|id| *id == expected).unwrap();
+                    ids[..=pos].rotate_right(1);
+                }
+            }
+        }
     }
 
     /// 仅在交互式 Windows 桌面运行。用黑白测试窗采样，确认中间帧不是空白宿主。

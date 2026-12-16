@@ -124,7 +124,7 @@ static TRAIL_SNAPSHOT: Mutex<TrailSnapshot> = Mutex::new(TrailSnapshot {
 
 enum SenderCmd {
     ReplayRightClick,
-    Perform(Gesture, bool),
+    Perform(Gesture, bool, isize),
 }
 
 static SENDER_TX: OnceLock<mpsc::Sender<SenderCmd>> = OnceLock::new();
@@ -138,7 +138,7 @@ fn sender_tx() -> &'static mpsc::Sender<SenderCmd> {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         SenderCmd::ReplayRightClick => replay_click(),
-                        SenderCmd::Perform(g, swap_lr) => perform(g, swap_lr),
+                        SenderCmd::Perform(g, swap_lr, screen) => perform(g, swap_lr, screen),
                     }
                 }
             });
@@ -858,17 +858,17 @@ fn replay_click() {
 }
 
 /// 异步执行手势对应的动作，避免阻塞主界面消息循环与手势钩子。
-pub fn perform_async(g: Gesture, swap_lr: bool) {
-    let _ = sender_tx().send(SenderCmd::Perform(g, swap_lr));
+pub fn perform_async(g: Gesture, swap_lr: bool, screen: isize) {
+    let _ = sender_tx().send(SenderCmd::Perform(g, swap_lr, screen));
 }
 
 /// 执行手势对应的动作（支持左右切桌面方向反转）。
-pub fn perform(g: Gesture, swap_lr: bool) {
+pub fn perform(g: Gesture, swap_lr: bool, screen: isize) {
     let (lctrl, lalt, lwin, tab, left, right) = (0xA2u16, 0xA4u16, 0x5Bu16, 0x09u16, 0x25u16, 0x27u16);
     unsafe {
         match g {
             // 直划交给独立动画线程，右键回放无需等待过渡完成。
-            Gesture::Left | Gesture::Right => switcher::request((g == Gesture::Left) ^ swap_lr),
+            Gesture::Left | Gesture::Right => switcher::request(screen, (g == Gesture::Left) ^ swap_lr),
             Gesture::DownLeft | Gesture::DownRight => {
                 let arrow = if (g == Gesture::DownLeft) ^ swap_lr { right } else { left };
                 send(&[
@@ -991,9 +991,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_RBUTTONUP => {
             let threshold = GESTURE_THRESHOLD_PCT.load(Ordering::Relaxed);
-            let outcome = match STATE.lock() {
-                Ok(mut st) => st.on_rbutton_up(mi.pt, threshold, now_tick),
-                Err(_) => ReleaseOutcome::Passthrough,
+            // 取本次按下点，防止横划跨屏或异步派发期间鼠标移动导致切错屏幕。
+            let (outcome, start) = match STATE.lock() {
+                Ok(mut st) => (st.on_rbutton_up(mi.pt, threshold, now_tick), st.start),
+                Err(_) => (ReleaseOutcome::Passthrough, mi.pt),
             };
             match outcome {
                 ReleaseOutcome::Passthrough => CallNextHookEx(None, code, wparam, lparam),
@@ -1001,7 +1002,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     if hide_hud {
                         clear_hud_snapshot(main);
                     }
-                    let _ = PostMessageW(main, WM_APP_GESTURE, WPARAM(gesture.id()), LPARAM(0));
+                    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+                    let screen = MonitorFromPoint(start, MONITOR_DEFAULTTONULL);
+                    let _ = PostMessageW(main, WM_APP_GESTURE, WPARAM(gesture.id()), LPARAM(screen.0 as isize));
                     LRESULT(1)
                 }
                 ReleaseOutcome::Cancelled { hide_hud } => {
