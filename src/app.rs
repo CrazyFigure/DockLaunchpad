@@ -1070,6 +1070,7 @@ pub struct App {
     pub tray: Tray,
     pub taskbar: TaskbarController,
     pub heartbeat: Option<Heartbeat>,
+    touchpad: crate::touchpad::Pad,
     pub guard_handle: Option<HANDLE>,
     pub docks: Vec<Dock>,
     pub topbars: Vec<TopBar>,
@@ -1273,6 +1274,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
         tray: Tray::new(hwnd, hinst),
         taskbar,
         heartbeat: None,
+        touchpad: Default::default(),
         guard_handle: None,
         docks: Vec::new(),
         topbars: Vec::new(),
@@ -1392,6 +1394,8 @@ pub fn run(launch: StartupLaunch) -> i32 {
 
 impl App {
     fn init(&mut self) {
+        // 上次断电或主进程与守护进程同时退出时补做恢复。
+        crate::touchpad::recover(None);
         self.heartbeat = Heartbeat::create(std::process::id());
         // 与窗口监控、顶部栏和守护进程初始化并行准备首屏图标。
         if self.config.topbar.enabled && tray_mirror::spawn_seed(self.hwnd, self.tray_icons.clone()) {
@@ -1422,6 +1426,7 @@ impl App {
         self.trash_full = items::recycle_bin_full();
         self.tray.add();
         self.spawn_guard();
+        self.sync_touchpad();
         // 安全前置门禁：双栏已创建、守护进程握手后才隐藏任务栏
         self.apply_taskbar_hide();
         self.sync_shelf_items();
@@ -1528,6 +1533,7 @@ impl App {
             return;
         }
         self.exiting = true;
+        self.touchpad.enable(self.hwnd, false);
         // 先交出任务栏隐藏所有权并取消在途托盘工作：卡住的后台线程此后不得再隐藏任务栏或留下遮罩，
         // 否则会把已经还原的原生任务栏再次藏起来（退出后任务栏不出现）。
         crate::taskbar::mark_exiting();
@@ -1674,6 +1680,18 @@ impl App {
 
     pub fn is_dark_ui(&self) -> bool {
         self.config.appearance.is_dark()
+    }
+
+    /// 守护进程握手成功后才允许接管。触控板开关独立于鼠标右键。
+    fn sync_touchpad(&mut self) {
+        self.touchpad.enable(self.hwnd, !self.exiting && self.guard_handle.is_some() && self.config.gestures.touchpad);
+    }
+
+    /// 复用鼠标横滑的每屏顺序、空间动画和反转设置。
+    fn pad_input(&mut self, param: LPARAM) {
+        if let Some((gesture, screen)) = self.touchpad.input(param) {
+            crate::launchpad::gesture::perform_async(gesture, &self.config.gestures, screen);
+        }
     }
 
     pub fn ensure_gesture_alive(&self) {
@@ -3731,6 +3749,7 @@ impl App {
                     crate::log::log("守护进程已退出，恢复任务栏并暂停隐藏");
                     let _ = CloseHandle(h);
                     self.guard_handle = None;
+                    self.sync_touchpad();
                     self.taskbar.restore_all();
                     self.taskbar.paused = true;
                 }
@@ -3923,6 +3942,7 @@ impl App {
 
     /// 设置页实时预览：应用当前配置（不落盘）。`rebuild` 表示显示器集合或启用状态变化需重建双栏。
     pub fn apply_config(&mut self, rebuild: bool) {
+        self.sync_touchpad();
         // 配置预览切换显隐模式后，丢弃上一模式尚未返回的窗口采样。
         self.dock_color_token += 1;
         self.update.sync_enabled(self.config.general.auto_check_update);
@@ -4048,6 +4068,7 @@ impl App {
             HotkeySlot::Restore => {
                 // 紧急恢复热键由守护进程持有：更新配置后重启守护进程
                 self.config.general.emergency_restore_hotkey = text.to_string();
+                self.touchpad.enable(self.hwnd, false);
                 if let Some(h) = self.guard_handle.take() {
                     unsafe {
                         let _ = TerminateProcess(h, 0);
@@ -4055,6 +4076,7 @@ impl App {
                     }
                 }
                 self.spawn_guard();
+                self.sync_touchpad();
             }
         }
         let _ = self.store.save_config(&self.config);
@@ -7439,6 +7461,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         crate::topbar::WM_APP_APPBAR => {}
         crate::update::WM_APP_UPDATE_REQUEST => app.request_update(),
         WM_HOTKEY => app.on_hotkey(wparam.0 as i32),
+        WM_INPUT => app.pad_input(lparam),
+        WM_INPUT_DEVICE_CHANGE if wparam.0 == 2 => app.touchpad.remove(lparam.0),
         WM_TIMER => app.on_timer(wparam.0),
         WM_DISPLAYCHANGE => {
             app.display_dirty_at = Some(Instant::now());
@@ -8204,6 +8228,7 @@ mod tests {
             tray: Tray::new(dummy_hwnd, crate::win32::hinstance()),
             taskbar,
             heartbeat: None,
+            touchpad: Default::default(),
             guard_handle: None,
             docks: vec![dock],
             topbars: Vec::new(),

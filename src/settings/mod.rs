@@ -86,17 +86,19 @@ pub enum Page {
     Launchpad,
     IconManager,
     Gestures,
+    Touchpad,
     Appearance,
     About,
 }
 
-const NAV: [(Page, &str); 8] = [
+const NAV: [(Page, &str); 9] = [
     (Page::General, "通用"),
     (Page::Dock, "底部Dock栏"),
     (Page::Topbar, "顶部菜单栏"),
     (Page::Launchpad, "启动台"),
     (Page::IconManager, "启动台图标管理"),
     (Page::Gestures, "鼠标手势"),
+    (Page::Touchpad, "触控板手势"),
     (Page::Appearance, "外观"),
     (Page::About, "关于"),
 ];
@@ -2198,6 +2200,7 @@ fn nav_badge_color(page: Page) -> Rgba {
         Page::Topbar => rgb(0x5856D6, 1.0),
         Page::Launchpad => rgb(0x34C759, 1.0),
         Page::IconManager => rgb(0x00A89D, 1.0),
+        Page::Touchpad => rgb(0x3478CC, 1.0),
         Page::Gestures => rgb(0xFF9500, 1.0),
         Page::Appearance => rgb(0xAF52DE, 1.0),
         Page::About => rgb(0x32ADE6, 1.0),
@@ -2423,7 +2426,7 @@ fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
         let white = rgb(0xFFFFFF, 0.96);
         if page == Page::About {
             draw_about_icon(sf, icx, cy, s * 0.82, white);
-        } else if page == Page::Gestures {
+        } else if matches!(page, Page::Gestures | Page::Touchpad) {
             draw_gesture_glyph(sf, icx, cy, 13.5 * s, GestureGlyph::UpDown, s);
         } else {
             draw_glyph(sf, nav_glyph(page), icx, cy, 12.5 * s, white);
@@ -3671,6 +3674,22 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_page_fits_at_common_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut dlg = Dlg::new(std::ptr::null_mut(), scale, &Config::default());
+            dlg.rebuild_fonts();
+            assert!(dlg.target.ensure(1, 1));
+            let rows = pages::rows(Page::Touchpad);
+            assert_eq!(rows.first(), Some(&Row::Toggle(Field::Touchpad)));
+            let height: i32 = rows.iter().map(|r| dlg.row_height(dlg.dc(), r, dlg.px(638.0)) + dlg.px(10.0)).sum();
+            assert!(height <= dlg.px(520.0));
+            let (width, _) = measure_text(dlg.dc(), Page::Touchpad.title(), dlg.font_nav);
+            assert!(width > 0 && width < dlg.px(128.0));
+            dlg.dispose();
+        }
+    }
+
+    #[test]
     fn gesture_cards_fit_at_common_scales() {
         // 默认窗口宽 880dp，扣除侧栏和两侧留白后可用 638dp。
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -3696,7 +3715,7 @@ mod tests {
 
     #[test]
     fn pages_cover_all_documented_rows() {
-        for page in [Page::General, Page::Dock, Page::Topbar, Page::Launchpad, Page::Gestures, Page::Appearance] {
+        for page in [Page::General, Page::Dock, Page::Topbar, Page::Launchpad, Page::Gestures, Page::Touchpad, Page::Appearance] {
             assert!(!pages::rows(page).is_empty());
         }
         assert!(pages::rows(Page::General).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyRestore))));

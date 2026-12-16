@@ -578,7 +578,8 @@ mod tests {
             let play = slide.play(false, GetForegroundWindow());
             let after = [pixel(50), pixel(250)];
             drop(slide);
-            crate::dock::items::activate_visible_window(white);
+            // 触控板和右键横滑均由后台线程置前，测试同样走正式的焦点交接和重试路径。
+            activate_visible(white, GetForegroundWindow(), true);
             let activated = GetForegroundWindow() == white;
             let _ = DestroyWindow(white);
             let _ = DestroyWindow(black);

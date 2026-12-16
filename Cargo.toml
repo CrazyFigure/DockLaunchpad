@@ -16,6 +16,7 @@ windows = { version = "=0.58.0", features = [
     "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Devices_Display",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

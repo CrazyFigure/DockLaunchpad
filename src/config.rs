@@ -600,6 +600,8 @@ pub struct CatalogCache {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GesturesCfg {
+    /// 触控板独立开关，旧配置默认开启，不依赖右键手势。
+    pub touchpad: bool,
     /// 是否启用全局右键手势（默认开启）。
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -618,6 +620,7 @@ impl Default for GesturesCfg {
     fn default() -> Self {
         Self {
             enabled: true,
+            touchpad: true,
             swap_lr: false,
             window_spaces: true,
             threshold: DEFAULT_GESTURE_THRESHOLD,

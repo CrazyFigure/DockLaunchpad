@@ -96,6 +96,7 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
     let store = Store::open();
     unsafe {
         let Ok(proc) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) else {
+            crate::touchpad::recover(Some(parent_pid));
             // 主进程已不存在：仅在恢复记录确属该父进程时修复后退出，避免误清重启后的新实例记录。
             if let Some(rec) = RecoveryRecord::load(&store).filter(|rec| rec.main_pid == parent_pid) {
                 if rec.restore() {
@@ -189,6 +190,8 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
             }
         };
         let _ = ctx_ptr;
+        // 即使任务栏没有恢复记录，触控板仍可能处于接管状态。
+        crate::touchpad::recover(Some(parent_pid));
         match reason {
             Reason::CleanExit => 0,
             Reason::Crash | Reason::Hang | Reason::Hotkey => {

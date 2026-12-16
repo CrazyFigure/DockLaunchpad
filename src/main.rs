@@ -30,6 +30,7 @@ mod settings;
 mod startup;
 mod taskbar;
 mod topbar;
+mod touchpad;
 mod tray;
 mod ui;
 mod update;

@@ -61,6 +61,7 @@ pub enum Field {
     LpEventWatch,
     LpRefreshChangedIcons,
     // 鼠标手势
+    Touchpad,
     GesturesEnabled,
     GestureSpaces,
     GesturesSwapLr,
@@ -212,6 +213,7 @@ impl Field {
             Field::LpScanOnShow => "打开启动台时静默刷新",
             Field::LpEventWatch => "事件驱动即时感知安装/卸载",
             Field::LpRefreshChangedIcons => "源文件更新时自动刷新图标",
+            Field::Touchpad => "启用三指横滑",
             Field::GesturesEnabled => "启用全局右键手势",
             Field::GestureSpaces => "横滑切换最大化窗口和桌面",
             Field::GesturesSwapLr => "反转左右划切换方向",
@@ -253,6 +255,7 @@ impl Field {
             Field::LpScanOnShow => "每次打开启动台后（至少间隔 5 秒）静默检查应用列表变化。",
             Field::LpEventWatch => "通过系统文件变更事件秒级同步桌面、开始菜单与商店应用增删。",
             Field::LpRefreshChangedIcons => "快捷方式指向或目标程序更新时自动清理旧图标磁盘缓存。",
+            Field::Touchpad => "适用于 Windows 精确式触控板。关闭或退出后恢复原有三指滑动设置。",
             Field::GesturesEnabled => "按住鼠标右键拖动切换应用或桌面、打开窗口切换器、任务视图或启动台；远控名单程序自动放行。",
             Field::GestureSpaces => "最大化和全屏窗口各占一项，最小化后仍保留。切到桌面时收起本屏大窗口。关闭后按应用切换。",
             Field::GesturesSwapLr => "默认左滑前进，下左折到右侧桌面。启用后两种手势的左右方向同时反转。",
@@ -303,6 +306,7 @@ impl Field {
             Field::LpScanOnShow => lp.scan_on_show,
             Field::LpEventWatch => lp.event_watch_enabled,
             Field::LpRefreshChangedIcons => lp.refresh_changed_icons,
+            Field::Touchpad => c.gestures.touchpad,
             Field::GesturesEnabled => c.gestures.enabled,
             Field::GestureSpaces => c.gestures.window_spaces,
             Field::GesturesSwapLr => c.gestures.swap_lr,
@@ -356,6 +360,7 @@ impl Field {
             Field::LpScanOnShow => c.launchpad.scan_on_show = v,
             Field::LpEventWatch => c.launchpad.event_watch_enabled = v,
             Field::LpRefreshChangedIcons => c.launchpad.refresh_changed_icons = v,
+            Field::Touchpad => c.gestures.touchpad = v,
             Field::GesturesEnabled => c.gestures.enabled = v,
             Field::GestureSpaces => c.gestures.window_spaces = v,
             Field::GesturesSwapLr => c.gestures.swap_lr = v,
@@ -514,6 +519,17 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touchpad_defaults_on_and_resets_independently() {
+        let mut cfg: Config = serde_json::from_str(r#"{"gestures":{"enabled":false,"swap_lr":true}}"#).unwrap();
+        assert_eq!(Field::Touchpad.get_bool(&cfg), Some(true));
+        Field::Touchpad.set_bool(&mut cfg, false);
+        let mut saved: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(Field::Touchpad.get_bool(&saved), Some(false));
+        Field::Touchpad.set_from(&mut saved, &Config::default());
+        assert!(saved.gestures.touchpad && !saved.gestures.enabled && saved.gestures.swap_lr);
+    }
 
     #[test]
     fn gesture_spaces_default_migrate_toggle_and_reset() {
