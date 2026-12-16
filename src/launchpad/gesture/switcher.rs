@@ -59,7 +59,52 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     true.into()
 }
 
-/// 首次按 Z 序建环，后续仅移除已关闭的应用、追加新应用，避免置前后在两个应用间反复跳转。
+/// 每屏仅在连续横滑期间固定顺序，让反向滑动可以沿原路返回。
+#[derive(Default)]
+struct SwipeSeries {
+    order: Vec<String>,
+    last: Option<(HWND, Instant)>,
+}
+
+impl SwipeSeries {
+    /// 停顿两秒或手动切换应用后，按本屏最近使用顺序重新开始。
+    /// 即使用户离开后又切回了上次目标，也要识别中间使用过的应用。
+    fn select(
+        &mut self,
+        apps: &[(String, HWND)],
+        active: HWND,
+        recent: &HashMap<isize, Instant>,
+        next: bool,
+        now: Instant,
+    ) -> Option<HWND> {
+        let continuing = self.last.is_some_and(|(target, start)| {
+            target == active
+                && now.duration_since(start) < Duration::from_secs(2)
+                && !recent
+                    .iter()
+                    .any(|(&h, &at)| h != active.0 as isize && at > start)
+        });
+        if !continuing {
+            // 当前应用为起点，没有前台记录的应用沿用原始 Z 序。
+            self.order.clear();
+            let mut ranked = apps.iter().collect::<Vec<_>>();
+            ranked.sort_by_key(|(_, h)| {
+                std::cmp::Reverse((*h == active, recent.get(&(h.0 as isize)).copied()))
+            });
+            self.order
+                .extend(ranked.into_iter().map(|(exe, _)| exe.clone()));
+        }
+        let current = apps
+            .iter()
+            .find(|(_, h)| *h == active)
+            .map_or("", |(exe, _)| exe.as_str());
+        let target = choose(&mut self.order, apps, current, next);
+        self.last = target.map(|h| (h, now));
+        target
+    }
+}
+
+/// 连滑时仅移除已关闭的应用、追加新应用，避免每次置前后在两个应用间反复跳转。
 fn choose(
     order: &mut Vec<String>,
     apps: &[(String, HWND)],
@@ -77,13 +122,15 @@ fn choose(
         Some(_) if n < 2 => return None,
         Some(i) if next => (i + 1) % n,
         Some(i) => (i + n - 1) % n,
-        None => return apps.first().map(|a| a.1),
+        // 全部最小化时从刚用过的应用开始，无窗口则不触发。
+        None if n == 0 => return None,
+        None => 0,
     };
     apps.iter().find(|a| a.0 == order[index]).map(|a| a.1)
 }
 
 /// 在动画末帧交接焦点。用户中途切走或目标关闭时，取消此次置前。
-fn switch(orders: &mut HashMap<isize, Vec<String>>, screen: isize, next: bool) {
+fn switch(orders: &mut HashMap<isize, SwipeSeries>, screen: isize, next: bool) {
     // 热插拔后丢弃已移除屏幕的历史，不将排队中的手势转给主屏。
     let monitors = win32::all_monitors();
     let connected = |id| monitors.iter().any(|m| m.hmonitor.0 as isize == id);
@@ -91,7 +138,7 @@ fn switch(orders: &mut HashMap<isize, Vec<String>>, screen: isize, next: bool) {
     if !connected(screen) {
         return;
     }
-    let order = orders.entry(screen).or_default();
+    let series = orders.entry(screen).or_default();
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -107,12 +154,21 @@ fn switch(orders: &mut HashMap<isize, Vec<String>>, screen: isize, next: bool) {
         }
         // 焦点可能留在另一屏。此时从本屏最上方的普通窗口继续，不借用别屏的同名应用。
         let apps = &scan.apps;
+        // 只取本屏候选窗口的记录，另一屏的手动操作不会打断本屏连滑。
+        let history = monitor::recent_foregrounds();
+        let recent: HashMap<_, _> = apps
+            .iter()
+            .filter_map(|&(_, h)| {
+                let key = (h.0 as isize, crate::taskbar::window_pid(h));
+                history.get(&key).map(|&at| (h.0 as isize, at))
+            })
+            .collect();
         let active = apps
             .iter()
             .find(|(_, h)| *h == owner)
-            .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()));
-        let current = active.map_or("", |(exe, _)| exe.as_str());
-        let Some(target) = choose(order, apps, current, next) else {
+            .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()))
+            .map_or(HWND::default(), |(_, h)| *h);
+        let Some(target) = series.select(apps, active, &recent, next, Instant::now()) else {
             return;
         };
         if target == owner || GetForegroundWindow() != fg || !on_screen(target, screen) {
@@ -128,8 +184,7 @@ fn switch(orders: &mut HashMap<isize, Vec<String>>, screen: isize, next: bool) {
             }
             None
         } else {
-            let old = active.map_or(HWND::default(), |(_, hwnd)| *hwnd);
-            Slide::new(old, target).and_then(|slide| slide.play(next, fg).then_some(slide))
+            Slide::new(active, target).and_then(|slide| slide.play(next, fg).then_some(slide))
         };
         if GetForegroundWindow() == fg
             && IsWindowVisible(target).as_bool()
@@ -341,10 +396,61 @@ mod tests {
         assert_eq!(pick(&mut order, &[1, 3, 4], "1", false), Some(4));
     }
 
+    /// 使用固定的窗口层级，确保手动切换和停顿后的选择由使用时间决定。
+    #[test]
+    fn recent_usage_refreshes_after_manual_switch_round_trip_and_pause() {
+        let mut series = SwipeSeries::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let h = |id: isize| HWND(id as _);
+        let apps = vec![
+            ("Edge".into(), h(1)),
+            ("WPS".into(), h(2)),
+            ("微信".into(), h(3)),
+        ];
+        let mut recent = HashMap::from([(2, at(0)), (3, at(100)), (1, at(200))]);
+        assert_eq!(
+            series.select(&apps, h(1), &recent, true, at(300)),
+            Some(h(3))
+        );
+        // 连滑时微信置前不应将 Edge 重新排到下一位。
+        recent.insert(3, at(550));
+        assert_eq!(
+            series.select(&apps, h(3), &recent, true, at(700)),
+            Some(h(2))
+        );
+        recent.insert(2, at(950));
+        // 通过其他方式切到微信又回到 WPS，不能继续沿旧顺序滑到 Edge。
+        recent.insert(3, at(1100));
+        recent.insert(2, at(1200));
+        assert_eq!(
+            series.select(&apps, h(2), &recent, true, at(1300)),
+            Some(h(3))
+        );
+        recent.insert(3, at(1550));
+        // 停顿后回到刚刚切出的 WPS。
+        assert_eq!(
+            series.select(&apps, h(3), &recent, true, at(3500)),
+            Some(h(2))
+        );
+        recent.insert(2, at(3750));
+        recent.insert(1, at(3900));
+        assert_eq!(
+            series.select(&apps, h(1), &recent, true, at(4050)),
+            Some(h(2))
+        );
+        assert_eq!(
+            series.select(&apps, HWND::default(), &recent, true, at(6500)),
+            Some(h(1))
+        );
+    }
+
     /// 模拟实际激活后的 Z 序变化，两个屏幕共享部分程序，但各有独立窗口和顺序。
     #[test]
     fn consecutive_swipes_wrap_and_retrace_each_screen() {
-        let mut orders = HashMap::<usize, Vec<String>>::new();
+        let mut orders = HashMap::<usize, SwipeSeries>::new();
+        let mut history = [HashMap::new(), HashMap::new()];
+        let mut now = Instant::now();
         let mut screens = [vec![1, 2, 3, 4], vec![3, 1, 5]];
         for next in [true, false] {
             for step in 0..12 {
@@ -353,8 +459,13 @@ mod tests {
                         .iter()
                         .map(|id| (id.to_string(), HWND((screen * 10 + id) as _)))
                         .collect::<Vec<_>>();
-                    let target =
-                        choose(orders.entry(screen).or_default(), &apps, &apps[0].0, next).unwrap();
+                    now += Duration::from_millis(400);
+                    let target = orders
+                        .entry(screen)
+                        .or_default()
+                        .select(&apps, apps[0].1, &history[screen], next, now)
+                        .unwrap();
+                    history[screen].insert(target.0 as isize, now + Duration::from_millis(220));
                     let initial: &[usize] = if screen == 0 {
                         &[1, 2, 3, 4]
                     } else {

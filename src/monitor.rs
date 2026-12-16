@@ -1598,6 +1598,27 @@ pub fn running_apps() -> Vec<RuntimeApp> {
     apps
 }
 
+/// 只在内存保留最近 128 个前台窗口。用进程号校验句柄复用，不记录标题或内容。
+static RECENT_FOREGROUNDS: Mutex<Vec<((isize, u32), Instant)>> = Mutex::new(Vec::new());
+
+/// 前台事件只登记窗口身份，屏幕归属、可切换性和应用去重留到横滑时判断。
+fn remember_foreground(hwnd: HWND) {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    if root.is_invalid() { return; }
+    let key = (root.0 as isize, window_pid(root));
+    let mut recent = RECENT_FOREGROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|(old, _)| old.0 != key.0);
+    if recent.len() == 128 {
+        recent.remove(0);
+    }
+    recent.push((key, Instant::now()));
+}
+
+/// 横滑时一次性取得快照，避免枚举窗口时反复加锁。
+pub(crate) fn recent_foregrounds() -> HashMap<(isize, u32), Instant> {
+    RECENT_FOREGROUNDS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
+}
+
 pub fn install(main_hwnd: HWND) {
     *MAIN_HWND.lock().unwrap_or_else(|e| e.into_inner()) = main_hwnd.0 as isize;
     let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1605,6 +1626,7 @@ pub fn install(main_hwnd: HWND) {
         return;
     }
     unsafe {
+        remember_foreground(GetForegroundWindow());
         let ranges: [(u32, u32); 4] = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
@@ -1665,6 +1687,9 @@ unsafe extern "system" fn on_event(
     {
         // 遮罩、提示和原生托盘显隐都不改变运行应用列表，避免重复刷新 Dock。
         return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        remember_foreground(hwnd);
     }
     // 前台切换与最小化/还原事件（含 Win+D 切换桌面与还原）立即投递不丢帧，其余高频移动事件保留 35ms 节流
     let urgent = matches!(
