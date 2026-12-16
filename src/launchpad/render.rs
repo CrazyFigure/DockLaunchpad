@@ -710,6 +710,8 @@ impl Fonts {
 }
 
 pub struct Renderer {
+    // 在窗口显示和系统主题变化时更新，避免动画每帧读取注册表。
+    pub(super) dark_theme: bool,
     target: DibTarget,
     /// 半分辨率预放大背景缓存（仅在可见时分配，隐藏即释放，消除每帧 HALFTONE 耗时）
     bg_half: DibTarget,
@@ -726,6 +728,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> windows::core::Result<Self> {
         Ok(Renderer {
+            dark_theme: crate::win32::system_uses_dark_theme(),
             target: DibTarget::default(),
             bg_half: DibTarget::default(),
             bg_sig: (0, 0, 0, false),
@@ -736,6 +739,26 @@ impl Renderer {
             wallpaper: WallpaperTexture::default(),
             search_bg_rgb: (0.22, 0.28, 0.43),
         })
+    }
+
+    /// 浅色模式保留白色高光，深色模式叠加半透明蓝灰，始终透出壁纸。
+    fn glass_fill(&self, light: Rgba, dark_alpha: f32) -> Rgba {
+        if self.dark_theme {
+            (0.06, 0.08, 0.14, dark_alpha)
+        } else {
+            light
+        }
+    }
+
+    /// 按下优先于悬停，两个主题都逐级增强反馈。
+    fn button_fill(&self, hover: bool, pressed: bool) -> Rgba {
+        if pressed {
+            self.glass_fill(C_PILL_PRESS, 0.44)
+        } else if hover {
+            self.glass_fill(C_PILL_HOVER, 0.34)
+        } else {
+            self.glass_fill(C_PILL_BG, 0.24)
+        }
     }
 
     /// 返回当前启用背景的平均感知亮度，用于前景色与玻璃按钮自适应调优。
@@ -782,7 +805,18 @@ impl Renderer {
         }
         let Some(bdc) = self.bg_half.mem_dc else { return };
         let drew = use_wallpaper && self.wallpaper.blit_cover(bdc, hw, hh);
-        if !drew {
+        if drew {
+            // HALFTONE 拉伸会清零 DIB 的 Alpha，预乘合成会因此把壁纸颜色截成黑灰。
+            // 只在重建缓存时恢复不透明底图，后续 COLORONCOLOR 放大直接复制该通道。
+            if let Some(sf) = self.bg_half.surface() {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+                    for pixel in std::slice::from_raw_parts_mut(sf.ptr, sf.w * sf.h) {
+                        *pixel |= 0xff00_0000;
+                    }
+                }
+            }
+        } else {
             if let Some(mut sf) = self.bg_half.surface() {
                 // 无壁纸时使用清透优雅的暮蓝柔光渐变背景
                 sf.clear_vertical_gradient((0.24, 0.30, 0.46), (0.17, 0.22, 0.36), (0.12, 0.16, 0.28));
@@ -1009,7 +1043,7 @@ impl Renderer {
 
             if is_sel {
                 let vr = cell_visual_rect(&c, icon_base, s);
-                surface.fill_rrect(&vr, 14.0 * s, C_SEL_FILL);
+                surface.fill_rrect(&vr, 14.0 * s, self.glass_fill(C_SEL_FILL, 0.32));
                 surface.stroke_rrect(&vr, 14.0 * s, (1.5 * s).max(1.0), C_SEL_BORDER);
             } else if is_hov {
                 let half = icon_base as f32 * 0.5 + 10.0 * s;
@@ -1025,7 +1059,7 @@ impl Renderer {
                     if is_drop {
                         (0.38, 0.65, 1.0, 0.24)
                     } else {
-                        C_ICON_HOVER
+                        self.glass_fill(C_ICON_HOVER, 0.24)
                     },
                 );
             }
@@ -1163,7 +1197,7 @@ impl Renderer {
             right: (icon_cx + half) as i32,
             bottom: (icon_cy + half) as i32,
         };
-        surface.fill_rrect(&r, 14.0 * s, (1.0, 1.0, 1.0, 0.14));
+        surface.fill_rrect(&r, 14.0 * s, self.glass_fill((1.0, 1.0, 1.0, 0.14), 0.26));
         surface.stroke_rrect(&r, 14.0 * s, 1.0, (1.0, 1.0, 1.0, 0.22));
     }
 
@@ -1337,21 +1371,7 @@ impl Renderer {
             ] {
                 let is_hov = f.hover_btn == Some(hit);
                 let is_prs = f.pressed_btn == Some(hit);
-                let bg = if light_bg {
-                    if is_prs {
-                        (0.06, 0.08, 0.14, 0.34)
-                    } else if is_hov {
-                        (0.06, 0.08, 0.14, 0.26)
-                    } else {
-                        (0.06, 0.08, 0.14, 0.16)
-                    }
-                } else if is_prs {
-                    C_PILL_PRESS
-                } else if is_hov {
-                    C_PILL_HOVER
-                } else {
-                    C_PILL_BG
-                };
+                let bg = self.button_fill(is_hov, is_prs);
                 let border_a = if light_bg {
                     if is_hov { 0.42 } else { 0.26 }
                 } else if is_hov {
@@ -1368,7 +1388,10 @@ impl Renderer {
                 );
                 let bx = (r.left + r.right) as f32 * 0.5;
                 let by = (r.top + r.bottom) as f32 * 0.5;
-                let c = if is_hov || is_prs {
+                // 浅色玻璃覆盖亮壁纸时，用深色笔画保证图标可辨。
+                let c = if light_bg && !self.dark_theme {
+                    (0.06, 0.08, 0.14, if is_hov || is_prs { 0.96 } else { 0.86 })
+                } else if is_hov || is_prs {
                     C_TEXT
                 } else if light_bg {
                     (1.0, 1.0, 1.0, 0.86)
@@ -1902,6 +1925,87 @@ mod tests {
         cache.trim_icons_to(300 * 1024);
         let kept = (0..8).filter(|i| cache.contains(&format!("k{i}"))).count();
         assert_eq!(kept, 2);
+    }
+
+    #[test]
+    fn wallpaper_glass_preserves_color_and_follows_system_theme() {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let layout = compute_layout(840, 600, 1.0, 56, 5, 3);
+        let mut renderer = Renderer::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // 使用纯蓝紫壁纸，便于区分正常混色与 Alpha 丢失后的灰色。
+        let path = dir.path().join("blue.bin");
+        let mut buf = b"WLP2".to_vec();
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&[185, 70, 75, 255].repeat(64));
+        std::fs::write(&path, buf).unwrap();
+        assert!(renderer.wallpaper.load_from_file(&path));
+        let items = ["启动台", "悬浮", "选中"].map(|name| ViewItem {
+            name: name.into(),
+            valid: true,
+            ..Default::default()
+        });
+        let frame = Frame {
+            items: &items,
+            neighbor_items: &[],
+            neighbor_offset: 0,
+            slide_x: 0.0,
+            hover: Some(1),
+            pressed_cell: None,
+            selected: Some(2),
+            page: 0,
+            pages: 1,
+            query_empty: true,
+            status: "",
+            empty_text: "",
+            hover_btn: Some(Hit::NewFolder),
+            pressed_btn: Some(Hit::Settings),
+            tooltip: None,
+            context_menu: None,
+            use_wallpaper: true,
+            icon_roundness: 0,
+            hidden_app_id: None,
+            drop_folder_id: None,
+            open_folder: None,
+            drag_ghost: None,
+        };
+        // 通过隐藏窗口走实际两次 GDI 缩放和控件绘制流程，不修改 Windows 设置。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(), windows::core::w!("STATIC"), None, WS_POPUP,
+                0, 0, layout.w, layout.h, None, None, None, None,
+            ).unwrap()
+        };
+        for dark in [false, true] {
+            renderer.dark_theme = dark;
+            assert!(renderer.paint(hwnd, &frame, &layout));
+            unsafe { let _ = windows::Win32::Graphics::Gdi::GdiFlush(); }
+            let sf = renderer.target.surface().unwrap();
+            let pixels = unsafe { std::slice::from_raw_parts(sf.ptr, sf.w * sf.h) };
+            // 在图标和按钮笔画外侧采样，蓝色通道应随叠加浓度逐步增强或减弱。
+            let blue = |x: i32, y: i32| {
+                let pixel = pixels[y as usize * sf.w + x as usize];
+                assert_eq!(pixel >> 24, 255);
+                assert!((pixel & 255) > ((pixel >> 16) & 255));
+                pixel & 255
+            };
+            let button = |r: RECT| blue(r.left + 5, (r.top + r.bottom) / 2);
+            let cell = |r: RECT| {
+                let (cy, _, _) = cell_content_bounds(&r, layout.icon_size, 1.0);
+                blue((r.left + r.right + layout.icon_size) / 2 + 5, cy.round() as i32)
+            };
+            let stronger = |a, b| if dark { a > b } else { a < b };
+            let base = blue(0, 0);
+            assert!(stronger(base, button(layout.add_btn)));
+            assert!(stronger(button(layout.add_btn), button(layout.new_folder_btn)));
+            assert!(stronger(button(layout.new_folder_btn), button(layout.settings_btn)));
+            assert!(stronger(base, cell(layout.cells[1])));
+            assert!(stronger(cell(layout.cells[1]), cell(layout.cells[2])));
+        }
+        unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 
     #[test]

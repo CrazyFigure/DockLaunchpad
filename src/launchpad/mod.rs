@@ -1834,6 +1834,8 @@ impl Launchpad {
                 self.layout.h as u32,
                 self.scale,
             );
+            // 重新打开时同步隐藏期间可能错过的主题变化。
+            self.renderer.dark_theme = crate::win32::system_uses_dark_theme();
             let was_visible = self.visible;
             self.visible = true;
             if !was_visible {
@@ -3104,6 +3106,11 @@ impl Launchpad {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 self.gesture_overlay.refresh_theme();
+                // 复用同一次系统主题查询，窗口打开期间也即时更新玻璃底色。
+                self.renderer.dark_theme = self.gesture_overlay.dark_theme;
+                if self.visible {
+                    self.invalidate();
+                }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
