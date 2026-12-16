@@ -1,6 +1,6 @@
 [package]
 name = "docklaunchpad"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 authors = ["CrazyFigure"]
 description = "macOS 风格 Dock、顶部菜单栏与启动台 for Windows 11"
