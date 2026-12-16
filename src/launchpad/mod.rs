@@ -479,7 +479,7 @@ impl GestureOverlay {
         &mut self,
         hinst: HINSTANCE,
         snap: &gesture::TrailSnapshot,
-        swap_lr: bool,
+        gestures: &GesturesCfg,
         launchpad_visible: bool,
     ) {
         if !snap.active || snap.pts.is_empty() {
@@ -540,7 +540,7 @@ impl GestureOverlay {
             max_y += stroke_pad;
 
             let label_info = snap.gesture.map(|g| {
-                let lbl = g.hud_label(swap_lr, launchpad_visible);
+                let lbl = g.hud_label(gestures.swap_lr, launchpad_visible, gestures.window_spaces);
                 let _ = self.text_target.ensure_at_least(16, 16);
                 let (tw, th) = self
                     .text_target
@@ -3272,7 +3272,7 @@ impl Launchpad {
             gesture::WM_APP_GESTURE_HUD => {
                 let snap = gesture::take_trail_snapshot();
                 self.gesture_overlay
-                    .update(self.hinst, &snap, self.gestures.swap_lr, self.visible);
+                    .update(self.hinst, &snap, &self.gestures, self.visible);
                 LRESULT(0)
             }
             gesture::WM_APP_GESTURE => {
@@ -3281,7 +3281,7 @@ impl Launchpad {
                     if g == Gesture::UpDown {
                         self.toggle();
                     } else {
-                        gesture::perform_async(g, self.gestures.swap_lr, lparam.0);
+                        gesture::perform_async(g, &self.gestures, lparam.0);
                     }
                 }
                 LRESULT(0)

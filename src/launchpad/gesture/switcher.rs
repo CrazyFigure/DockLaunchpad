@@ -1,4 +1,6 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
+mod spaces;
+
 use crate::{monitor, win32};
 use std::collections::HashMap;
 use std::sync::{mpsc, OnceLock};
@@ -10,21 +12,21 @@ use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 快速连划只保留一个待执行动作，避免用户停止后仍连续切换。
-pub(super) fn request(screen: isize, next: bool) {
-    static TX: OnceLock<mpsc::SyncSender<(isize, bool)>> = OnceLock::new();
+pub(super) fn request(screen: isize, next: bool, spaces: bool) {
+    static TX: OnceLock<mpsc::SyncSender<(isize, bool, bool)>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
         let _ = std::thread::Builder::new()
             .name("gesture-switch".into())
             .spawn(move || {
                 let mut orders = HashMap::new();
-                while let Ok((screen, next)) = rx.recv() {
-                    switch(&mut orders, screen, next);
+                while let Ok((screen, next, spaces)) = rx.recv() {
+                    switch(&mut orders, screen, next, spaces);
                 }
             });
         tx
     });
-    let _ = tx.try_send((screen, next));
+    let _ = tx.try_send((screen, next, spaces));
 }
 
 /// 屏幕归属按窗口与屏幕的最大重叠面积判断，最小化窗口使用还原前的位置。
@@ -129,49 +131,73 @@ fn choose(
     apps.iter().find(|a| a.0 == order[index]).map(|a| a.1)
 }
 
+/// 原有应用模式按可执行文件合并，保留每屏最近使用顺序。
+unsafe fn select_app(
+    series: &mut SwipeSeries,
+    screen: isize,
+    owner: HWND,
+    next: bool,
+) -> Option<(HWND, HWND)> {
+    let mut scan = Scan {
+        screen,
+        apps: Vec::new(),
+    };
+    if EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)).is_err() {
+        return None;
+    }
+    // 焦点可能留在另一屏。此时从本屏最上方的普通窗口继续，不借用别屏的同名应用。
+    let apps = &scan.apps;
+    // 只取本屏候选窗口的记录，另一屏的手动操作不会打断本屏连滑。
+    let history = monitor::recent_foregrounds();
+    let recent: HashMap<_, _> = apps
+        .iter()
+        .filter_map(|&(_, h)| {
+            let key = (h.0 as isize, crate::taskbar::window_pid(h));
+            history.get(&key).map(|&at| (h.0 as isize, at))
+        })
+        .collect();
+    let active = apps
+        .iter()
+        .find(|(_, h)| *h == owner)
+        .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()))
+        .map_or(HWND::default(), |(_, h)| *h);
+    let target = series.select(apps, active, &recent, next, Instant::now())?;
+    Some((active, target))
+}
+
 /// 在动画末帧交接焦点。用户中途切走或目标关闭时，取消此次置前。
-fn switch(orders: &mut HashMap<isize, SwipeSeries>, screen: isize, next: bool) {
+fn switch(
+    orders: &mut HashMap<(isize, bool), SwipeSeries>,
+    screen: isize,
+    next: bool,
+    spaces: bool,
+) {
     // 热插拔后丢弃已移除屏幕的历史，不将排队中的手势转给主屏。
     let monitors = win32::all_monitors();
     let connected = |id| monitors.iter().any(|m| m.hmonitor.0 as isize == id);
-    orders.retain(|id, _| connected(*id));
-    if !connected(screen) {
+    orders.retain(|(id, mode), _| *mode == spaces && connected(*id));
+    let Some(mon) = monitors.iter().find(|m| m.hmonitor.0 as isize == screen) else {
         return;
-    }
-    let series = orders.entry(screen).or_default();
+    };
+    let series = orders.entry((screen, spaces)).or_default();
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
             return;
         }
         let owner = GetAncestor(fg, GA_ROOTOWNER);
-        let mut scan = Scan {
-            screen,
-            apps: Vec::new(),
+        let selection = if spaces {
+            spaces::select(series, *mon, fg, next)
+        } else {
+            select_app(series, screen, owner, next)
         };
-        if EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)).is_err() {
-            return;
-        }
-        // 焦点可能留在另一屏。此时从本屏最上方的普通窗口继续，不借用别屏的同名应用。
-        let apps = &scan.apps;
-        // 只取本屏候选窗口的记录，另一屏的手动操作不会打断本屏连滑。
-        let history = monitor::recent_foregrounds();
-        let recent: HashMap<_, _> = apps
-            .iter()
-            .filter_map(|&(_, h)| {
-                let key = (h.0 as isize, crate::taskbar::window_pid(h));
-                history.get(&key).map(|&at| (h.0 as isize, at))
-            })
-            .collect();
-        let active = apps
-            .iter()
-            .find(|(_, h)| *h == owner)
-            .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()))
-            .map_or(HWND::default(), |(_, h)| *h);
-        let Some(target) = series.select(apps, active, &recent, next, Instant::now()) else {
+        let Some((active, target)) = selection else {
             return;
         };
-        if target == owner || GetForegroundWindow() != fg || !on_screen(target, screen) {
+        if (target == owner && !IsIconic(target).as_bool())
+            || GetForegroundWindow() != fg
+            || !on_screen(target, screen)
+        {
             return;
         }
         // 最小化窗口没有可靠的实时画面，交给系统按原始大小还原，再复核焦点。
@@ -190,29 +216,38 @@ fn switch(orders: &mut HashMap<isize, SwipeSeries>, screen: isize, next: bool) {
             && IsWindowVisible(target).as_bool()
             && !IsIconic(target).as_bool()
             && on_screen(target, screen)
-            && monitor::is_restorable_app_window(target)
+            && if spaces {
+                monitor::is_space_window(target, true)
+            } else {
+                monitor::is_restorable_app_window(target)
+            }
+        {
+            activate_visible(target, fg, overlay.is_some());
+        }
+    }
+}
+
+/// 桌面和独立窗口使用同一套焦点交接规则，避免后台切屏后焦点留在已最小化的旧窗口。
+unsafe fn activate_visible(target: HWND, fg: HWND, wait_frame: bool) {
+    crate::dock::items::activate_visible_window(target);
+    if wait_frame {
+        let _ = DwmFlush();
+    }
+    // 后台线程的置前请求可能被系统拒绝。仅原窗口仍持有焦点时，
+    // 以零位移输入续接本次鼠标操作并重试一次，不触碰修饰键或移动光标。
+    if GetForegroundWindow() == fg && !crate::dock::items::window_is_active(target, fg) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let mut input = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        input.Anonymous.mi.dwFlags = MOUSEEVENTF_MOVE;
+        input.Anonymous.mi.dwExtraInfo = super::MAGIC_EXTRA;
+        if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1
+            && GetForegroundWindow() == fg
         {
             crate::dock::items::activate_visible_window(target);
-            if overlay.is_some() {
-                let _ = DwmFlush();
-            }
-            // 后台线程的置前请求可能被系统拒绝。仅原窗口仍持有焦点时，
-            // 以零位移输入续接本次鼠标操作并重试一次，不触碰修饰键或移动光标。
-            if GetForegroundWindow() == fg && !crate::dock::items::window_is_active(target, fg) {
-                use windows::Win32::UI::Input::KeyboardAndMouse::*;
-                let mut input = INPUT {
-                    r#type: INPUT_MOUSE,
-                    ..Default::default()
-                };
-                input.Anonymous.mi.dwFlags = MOUSEEVENTF_MOVE;
-                input.Anonymous.mi.dwExtraInfo = super::MAGIC_EXTRA;
-                if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1
-                    && GetForegroundWindow() == fg
-                {
-                    crate::dock::items::activate_visible_window(target);
-                    let _ = DwmFlush();
-                }
-            }
+            let _ = DwmFlush();
         }
     }
 }
@@ -316,7 +351,8 @@ impl Slide {
                 && r.top <= area.top
                 && r.bottom >= area.bottom
         };
-        let outgoing = if covers(monitor::visible_window_rect(old))
+        let outgoing = if !old.is_invalid()
+            && covers(monitor::visible_window_rect(old))
             && covers(monitor::visible_window_rect(target))
         {
             Layer::new(host.0, old, area)

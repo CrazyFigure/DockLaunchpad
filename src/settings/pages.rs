@@ -120,6 +120,7 @@ pub fn rows(page: Page) -> Vec<Row> {
         Page::Gestures => vec![
             Row::Section("触控手势"),
             Row::Toggle(Field::GesturesEnabled),
+            Row::Toggle(Field::GestureSpaces),
             Row::Toggle(Field::GesturesSwapLr),
             Row::Slider(Field::GesturesThreshold),
             Row::Section("可用手势动作"),

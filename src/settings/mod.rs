@@ -2638,8 +2638,8 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
 
 // 卡片只标明动作类别，反转方向时仍与实际操作一致。
 const GESTURE_CARDS: [(GestureGlyph, &str, &str); 7] = [
-    (GestureGlyph::Left, "左滑\n切换应用", "按住右键向左滑动切换应用，默认前进"),
-    (GestureGlyph::Right, "右滑\n切换应用", "按住右键向右滑动切换应用，默认返回"),
+    (GestureGlyph::Left, "左滑\n向前切换", "按住右键向左滑动，默认前进"),
+    (GestureGlyph::Right, "右滑\n向后切换", "按住右键向右滑动，默认返回"),
     (GestureGlyph::DownLeft, "下左折\n切换桌面", "按住右键先向下再向左滑动，默认切到右侧桌面"),
     (GestureGlyph::DownRight, "下右折\n切换桌面", "按住右键先向下再向右滑动，默认切到左侧桌面"),
     (GestureGlyph::Up, "上滑\n切换窗口", "按住右键上滑打开窗口切换器"),

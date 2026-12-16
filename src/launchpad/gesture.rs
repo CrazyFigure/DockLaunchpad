@@ -72,8 +72,10 @@ impl Gesture {
     }
 
     /// 返回实时轨迹浮窗展示的简洁动作名称。
-    pub fn hud_label(self, swap_lr: bool, launchpad_visible: bool) -> &'static str {
+    pub fn hud_label(self, swap_lr: bool, launchpad_visible: bool, spaces: bool) -> &'static str {
         match self {
+            Gesture::Left if spaces => if swap_lr { "← 上一个空间" } else { "← 下一个空间" },
+            Gesture::Right if spaces => if swap_lr { "→ 下一个空间" } else { "→ 上一个空间" },
             Gesture::Left => if swap_lr { "← 上一个应用" } else { "← 下一个应用" },
             Gesture::Right => if swap_lr { "→ 下一个应用" } else { "→ 上一个应用" },
             Gesture::DownLeft => if swap_lr { "↲ 向左切桌面" } else { "↲ 向右切桌面" },
@@ -124,7 +126,7 @@ static TRAIL_SNAPSHOT: Mutex<TrailSnapshot> = Mutex::new(TrailSnapshot {
 
 enum SenderCmd {
     ReplayRightClick,
-    Perform(Gesture, bool, isize),
+    Perform(Gesture, bool),
 }
 
 static SENDER_TX: OnceLock<mpsc::Sender<SenderCmd>> = OnceLock::new();
@@ -138,7 +140,7 @@ fn sender_tx() -> &'static mpsc::Sender<SenderCmd> {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         SenderCmd::ReplayRightClick => replay_click(),
-                        SenderCmd::Perform(g, swap_lr, screen) => perform(g, swap_lr, screen),
+                        SenderCmd::Perform(g, swap_lr) => perform(g, swap_lr),
                     }
                 }
             });
@@ -858,17 +860,21 @@ fn replay_click() {
 }
 
 /// 异步执行手势对应的动作，避免阻塞主界面消息循环与手势钩子。
-pub fn perform_async(g: Gesture, swap_lr: bool, screen: isize) {
-    let _ = sender_tx().send(SenderCmd::Perform(g, swap_lr, screen));
+pub fn perform_async(g: Gesture, cfg: &crate::config::GesturesCfg, screen: isize) {
+    // 横滑交给独立动画线程，并随手势传递当时的模式，避免设置变更影响已排队的动作。
+    if matches!(g, Gesture::Left | Gesture::Right) {
+        switcher::request(screen, (g == Gesture::Left) ^ cfg.swap_lr, cfg.window_spaces);
+    } else {
+        let _ = sender_tx().send(SenderCmd::Perform(g, cfg.swap_lr));
+    }
 }
 
 /// 执行手势对应的动作（支持左右切桌面方向反转）。
-pub fn perform(g: Gesture, swap_lr: bool, screen: isize) {
+fn perform(g: Gesture, swap_lr: bool) {
     let (lctrl, lalt, lwin, tab, left, right) = (0xA2u16, 0xA4u16, 0x5Bu16, 0x09u16, 0x25u16, 0x27u16);
     unsafe {
         match g {
-            // 直划交给独立动画线程，右键回放无需等待过渡完成。
-            Gesture::Left | Gesture::Right => switcher::request(screen, (g == Gesture::Left) ^ swap_lr),
+            Gesture::Left | Gesture::Right => {}
             Gesture::DownLeft | Gesture::DownRight => {
                 let arrow = if (g == Gesture::DownLeft) ^ swap_lr { right } else { left };
                 send(&[
@@ -1112,10 +1118,10 @@ mod tests {
 
     #[test]
     fn hud_labels_and_compaction_work() {
-        assert_eq!(Gesture::UpDown.hud_label(false, false), "打开启动台");
-        assert_eq!(Gesture::UpDown.hud_label(false, true), "收起启动台");
-        assert_eq!(Gesture::DownUp.hud_label(false, false), "全部窗口");
-        assert_ne!(Gesture::Left.hud_label(false, false), Gesture::Left.hud_label(true, false));
+        assert_eq!(Gesture::UpDown.hud_label(false, false, false), "打开启动台");
+        assert_eq!(Gesture::UpDown.hud_label(false, true, false), "收起启动台");
+        assert_eq!(Gesture::DownUp.hud_label(false, false, false), "全部窗口");
+        assert_ne!(Gesture::Left.hud_label(false, false, false), Gesture::Left.hud_label(true, false, false));
 
         let mut pts: Vec<POINT> = (0..20).map(|i| pt(i * 4, i * 2)).collect();
         let first = pts[0];

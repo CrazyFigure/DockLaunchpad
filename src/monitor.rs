@@ -1196,16 +1196,21 @@ pub fn dock_backdrop_windows(cap_screen: RECT) -> Vec<HWND> {
 
 /// 判断窗口是否为可切换的普通顶层应用窗口（复用已获取的类名避免重复查询）。
 fn is_app_window_with_class(hwnd: HWND, class: &str) -> bool {
-    (unsafe { IsWindowVisible(hwnd).as_bool() }) && is_app_window_kind(hwnd, class)
+    (unsafe { IsWindowVisible(hwnd).as_bool() }) && is_app_window_kind(hwnd, class, false)
 }
 
 /// 已确认的应用窗口可在隐藏时恢复。菜单、提示和辅助窗不参与恢复。
 pub(crate) fn is_restorable_app_window(hwnd: HWND) -> bool {
     (unsafe { IsWindow(hwnd).as_bool() && GetAncestor(hwnd, GA_ROOT) == hwnd })
-        && is_app_window_kind(hwnd, &class_name(hwnd))
+        && is_app_window_kind(hwnd, &class_name(hwnd), false)
 }
 
-fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
+/// 空间切换允许没有系统边框的全屏程序，其余窗口仍遵循 Dock 的筛选规则。
+pub(crate) fn is_space_window(hwnd: HWND, expanded: bool) -> bool {
+    is_app_window_kind(hwnd, &class_name(hwnd), expanded)
+}
+
+fn is_app_window_kind(hwnd: HWND, class: &str, expanded: bool) -> bool {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if ex & WS_EX_TOOLWINDOW.0 != 0 || ex & WS_EX_NOACTIVATE.0 != 0 {
@@ -1225,7 +1230,7 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
         }
         // 必须有标题且为可切换窗口
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 == 0
+        if !expanded && style & WS_CAPTION.0 == 0
             && style & WS_SYSMENU.0 == 0
             && style & WS_THICKFRAME.0 == 0
             && (ex & WS_EX_APPWINDOW.0 == 0)
@@ -1236,8 +1241,30 @@ fn is_app_window_kind(hwnd: HWND, class: &str) -> bool {
     }
 }
 
+/// 最小化后 IsZoomed 和屏幕坐标都会失真，沿用最近一次可见状态，关闭或还原后清除。
+static EXPANDED_WINDOWS: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
+
+/// 用进程号校验窗口句柄，避免把其他进程新建的窗口误当作最大化窗口。
+pub(crate) fn expanded_before_minimize(hwnd: HWND) -> bool {
+    let key = (hwnd.0 as isize, window_pid(hwnd));
+    EXPANDED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+}
+
+/// 按四条边判定全屏，避免普通大窗口仅因尺寸相近而被当成独立空间。
+pub(crate) fn expanded_window(hwnd: HWND, mon: MonitorInfo) -> bool {
+    if unsafe { IsZoomed(hwnd).as_bool() } {
+        return true;
+    }
+    let r = visible_window_rect(hwnd);
+    let covers = |area: RECT| r.left <= area.left + 1 && r.top <= area.top + 1
+        && r.right >= area.right - 1 && r.bottom >= area.bottom - 1;
+    // 无边框程序的最大化可能只有工作区几何信息，普通带边框窗口必须确实进入全屏。
+    covers(mon.rect) || (covers(mon.work) && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 } & WS_CAPTION.0 == 0)
+}
+
 #[derive(Default)]
 struct EnumScan {
+    expanded: Vec<(isize, u32)>,
     released: Vec<ReleasedTop>,
     windows: Vec<WinInfo>,
     /// 同一轮多个窗口共用进程身份查询，下一轮可跟进新启动或重新挂载的进程。
@@ -1377,6 +1404,7 @@ pub(crate) fn refresh_with_released(released: Vec<ReleasedTop>) -> bool {
             new_state.maximized_rect = Some(m.rect);
         }
     }
+    *EXPANDED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = scan.expanded;
     scan.windows.sort_by(|a, b| (a.hwnd.0 as isize).cmp(&(b.hwnd.0 as isize)));
     new_state.windows = scan.windows;
     new_state.covering_apps = scan.covering_apps;
@@ -1479,8 +1507,15 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let title = window_text(hwnd);
         let display_name = app_display_name(&exe_raw, Some(&title));
         let minimized = IsIconic(hwnd).as_bool();
+        if minimized && expanded_before_minimize(hwnd) {
+            scan.expanded.push((hwnd.0 as isize, window_pid(hwnd)));
+        }
         if !minimized {
             if let Some(mon) = monitor_of_window(hwnd) {
+                // 按窗口记录，不能只记每屏最前面的一个最大化窗口。
+                if expanded_window(hwnd, mon) {
+                    scan.expanded.push((hwnd.0 as isize, window_pid(hwnd)));
+                }
                 let hmon = mon.hmonitor.0 as isize;
                 if !scan.decided_monitors.contains(&hmon) {
                     let r = visible_window_rect(hwnd);

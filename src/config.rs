@@ -606,6 +606,9 @@ pub struct GesturesCfg {
     /// 左右手势切换应用和桌面的方向是否反转（默认关闭）。
     #[serde(default)]
     pub swap_lr: bool,
+    /// 横滑默认按最大化和全屏窗口切换，普通窗口共用一个桌面。旧配置也采用新默认值。
+    #[serde(default = "default_true")]
+    pub window_spaces: bool,
     /// 手势识别最低匹配度百分比（50..=95，默认 70）。
     #[serde(default = "default_gesture_threshold")]
     pub threshold: u8,
@@ -616,6 +619,7 @@ impl Default for GesturesCfg {
         Self {
             enabled: true,
             swap_lr: false,
+            window_spaces: true,
             threshold: DEFAULT_GESTURE_THRESHOLD,
         }
     }
