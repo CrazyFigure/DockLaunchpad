@@ -86,13 +86,22 @@ pub fn shelf_icon_pixels(
     app_icons: &crate::dock::icons::IconCache,
     tray_icons: &TrayIconCache,
 ) -> Option<IconPixels> {
-    item.uia_key.as_deref().and_then(|key| tray_icons.get(key))
-        .or_else(|| tray_icons.get(&format!("win:{}", item.key)))
-        .or_else(|| tray_icons.get(&item.key))
+    item.uia_key.as_deref().and_then(|key| tray_icons.get_for_display(key))
+        .or_else(|| tray_icons.get_for_display(&format!("win:{}", item.key)))
+        .or_else(|| tray_icons.get_for_display(&item.key))
         .or_else(|| {
             let key = item.app_icon_key.as_deref()?;
-            app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE)
+            app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE).map(fit_tray_icon)
         })
+}
+
+/// 快照、窗口和应用资源可能保留不同宽度的透明边。只在绘制时对齐实时采样的可见范围，
+/// 保留原始分辨率交给绘制器等比缩放，避免让裁边结果参与哈希和提醒判定。
+fn fit_tray_icon(icon: IconPixels) -> IconPixels {
+    crop_opaque(&icon)
+        // 闪烁过渡帧可能只剩小点或角标，不将其放大到整个图标槽。
+        .filter(|p| p.w.max(p.h) * 2 >= icon.w.max(icon.h))
+        .unwrap_or(icon)
 }
 
 impl TrayItem {
@@ -3161,6 +3170,13 @@ impl TrayIconCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|(p, _, _, _)| p.clone())
     }
 
+    /// 同一次读取取得来源和像素。实时帧已经裁边居中，直接复用，其他来源在锁外处理。
+    pub(super) fn get_for_display(&self, key: &str) -> Option<IconPixels> {
+        let (icon, source) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+            .map(|(p, _, _, source)| (p.clone(), *source))?;
+        Some(if source == IconSource::Live { icon } else { fit_tray_icon(icon) })
+    }
+
     /// 提醒视觉状态：处于提醒态时返回当前相位，供渲染层叠加强调色角标。
     pub fn attention_visual(&self, key: &str) -> Option<crate::attention::AttentionVisual> {
         self.attention.lock().unwrap_or_else(|error| error.into_inner()).visual(key)
@@ -3370,6 +3386,10 @@ fn crop_opaque(px: &IconPixels) -> Option<IconPixels> {
         return None;
     }
     let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+    // 无留白时共享原图，避免每次绘制都分配像素缓冲区。
+    if cw == w && ch == h {
+        return Some(px.clone());
+    }
     let mut out = vec![0u8; cw * ch * 4];
     for y in 0..ch {
         for x in 0..cw {
@@ -3519,6 +3539,54 @@ mod tests {
         assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, fallback.px);
         assert!(tray_icons.insert_if_changed(&item.key, native.clone(), 2));
         assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, native.px);
+    }
+
+    #[test]
+    fn tray_display_keeps_empty_frames_and_isolated_dots() {
+        // 透明帧和孤立提示点都要保持原画布，不能放大成整块色斑。
+        let mut frame = solid_icon_32([0; 4]);
+        assert!(Arc::ptr_eq(&fit_tray_icon(frame.clone()).px, &frame.px));
+        Arc::make_mut(&mut frame.px)[0..4].copy_from_slice(&[0, 0, 255, 255]);
+        assert!(Arc::ptr_eq(&fit_tray_icon(frame.clone()).px, &frame.px));
+    }
+
+    #[test]
+    fn tray_source_changes_keep_visible_size_and_raw_pixels() {
+        // 用不对称留白模拟启动快照，实时采样则已裁边并等比居中。
+        let item = tray_item("尺寸测试", true);
+        let cache = TrayIconCache::default();
+        let apps = crate::dock::icons::IconCache::default();
+        let mut padded = vec![0; 32 * 32 * 4];
+        for y in 10..22 {
+            for x in 3..27 {
+                let i = (y * 32 + x) * 4;
+                padded[i..i + 4].copy_from_slice(&[40, 160, 80, 255]);
+            }
+        }
+        let snapshot = IconPixels { w: 32, h: 32, px: Arc::new(padded) };
+        let live = normalize_square(&crop_opaque(&snapshot).unwrap(), 32).unwrap();
+        // 比较实际绘制的覆盖范围。短边按比例取整时，两端可能各有半个像素的抗锯齿。
+        let render = || {
+            let icon = shelf_icon_pixels(&item, &apps, &cache).unwrap();
+            [16, 18, 24, 36].map(|size| {
+                let mut pixels = vec![0u32; 48 * 48];
+                let mut surface = crate::ui::Surface { w: 48, h: 48, ptr: pixels.as_mut_ptr(), clip: None };
+                surface.draw_tray_icon(&icon, 24.0, 24.0, size as f32, false);
+                let row = &pixels[24 * 48..25 * 48];
+                let left = row.iter().position(|&p| p >> 24 > 40).unwrap();
+                let right = row.iter().rposition(|&p| p >> 24 > 40).unwrap() + 1;
+                assert_eq!((left, right), (24 - size / 2, 24 + size / 2));
+                let height: u32 = pixels.iter().skip(24).step_by(48).map(|p| p >> 24).sum();
+                assert_eq!((height + 127) / 255, size as u32 / 2);
+                (left, right)
+            })
+        };
+        cache.insert(&item.key, snapshot.clone(), 1);
+        let before = render();
+        assert!(Arc::ptr_eq(&cache.get(&item.key).unwrap().px, &snapshot.px));
+        assert!(cache.insert_live_if_changed(&item.key, live, 2));
+        assert_eq!(before, render());
+        assert!(cache.has_live_sample(&item.key, 2));
     }
 
     #[test]

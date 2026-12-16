@@ -141,7 +141,7 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
                     crate::topbar::tray_popover::draw_shelf_item_icon_with_attention(
                         &mut sf, &mut bar.scratch, bar.font, item, &app_icons, tray_icons, cx, cy, 16.0 * s, !bar.dark_text, s, attention,
                     );
-                } else if let Some(p) = tray_icons.get(key) {
+                } else if let Some(p) = tray_icons.get_for_display(key) {
                     sf.draw_tray_icon(&p, cx, cy, 16.0 * s, !bar.dark_text);
                 }
             }
@@ -217,7 +217,7 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
         sf.stroke_rrect(&pill, 6.0 * s, (1.0 * s).max(1.0), (accent.0, accent.1, accent.2, 0.75));
         if let Some(item) = bar.tray_items.iter().find(|t| t.key == drag.key) {
             crate::topbar::tray_popover::draw_shelf_item_icon(&mut sf, &mut bar.scratch, bar.font, item, &app_icons, tray_icons, draw_cx, h as f32 * 0.5, 17.5 * s, !bar.dark_text, s);
-        } else if let Some(p) = tray_icons.get(&drag.key) {
+        } else if let Some(p) = tray_icons.get_for_display(&drag.key) {
             sf.draw_tray_icon(&p, draw_cx, h as f32 * 0.5, 17.5 * s, !bar.dark_text);
         }
     }
