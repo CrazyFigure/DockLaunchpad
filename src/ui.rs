@@ -272,6 +272,15 @@ pub enum GestureGlyph {
     DownUp,
 }
 
+/// 触控板三指手势方向字形（用于「触控板手势」设置页卡片展示）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TouchpadGestureGlyph {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 
 /// 创建 ClearType 抗锯齿字体（像素高度，负值表示字符高度）。
 pub fn make_font(px: i32, weight: i32) -> HFONT {
@@ -1216,6 +1225,33 @@ impl Surface {
         }
     }
 
+    /// 使用浮点边界绘制抗锯齿圆角矩形描边，避免小尺寸图标在不同 DPI 下取整失真。
+    pub fn stroke_rrect_f(&mut self, left: f32, top: f32, right: f32, bottom: f32, radius: f32, width: f32, c: Rgba) {
+        if c.3 <= 0.001 || width <= 0.0 || right <= left || bottom <= top {
+            return;
+        }
+        let half = width * 0.5;
+        let max_r = ((right - left).min(bottom - top) * 0.5).max(0.0);
+        let radius = radius.min(max_r);
+        let pad = half.ceil() as i32 + 2;
+        let (x0, y0, x1, y1) = self.clamp_bounds(
+            left.floor() as i32 - pad,
+            top.floor() as i32 - pad,
+            right.ceil() as i32 + pad,
+            bottom.ceil() as i32 + pad,
+        );
+        for y in y0..y1 {
+            let fy = y as f32 + 0.5;
+            for x in x0..x1 {
+                let d = Self::sd_rrect(x as f32 + 0.5, fy, left, top, right, bottom, radius).abs();
+                if d < half + 0.5 {
+                    let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+                    self.blend(x, y, (c.0, c.1, c.2, c.3 * cov));
+                }
+            }
+        }
+    }
+
     pub fn stroke_rrect(&mut self, r: &RECT, radius: f32, width: f32, c: Rgba) {
         self.stroke_rrect_impl(r, radius, width, c, false);
     }
@@ -1321,6 +1357,32 @@ impl Surface {
                 let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - radius;
                 if d < 0.5 {
                     let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend(x, y, (c.0, c.1, c.2, c.3 * cov));
+                }
+            }
+        }
+    }
+
+    /// 抗锯齿填充左半圆（用于外观对比度图标）。
+    pub fn fill_half_circle_left(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba) {
+        if c.3 <= 0.001 || radius <= 0.0 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.clamp_bounds(
+            (cx - radius - 1.0).floor() as i32,
+            (cy - radius - 1.0).floor() as i32,
+            cx.ceil() as i32 + 1,
+            (cy + radius + 1.0).ceil() as i32,
+        );
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let d_circle = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - radius;
+                let cov_circle = (0.5 - d_circle).clamp(0.0, 1.0);
+                let cov_left = (cx - px + 0.5).clamp(0.0, 1.0);
+                let cov = cov_circle.min(cov_left);
+                if cov > 0.001 {
                     self.blend(x, y, (c.0, c.1, c.2, c.3 * cov));
                 }
             }
@@ -3739,11 +3801,13 @@ pub fn draw_glyph(sf: &mut Surface, glyph: Glyph, cx: f32, cy: f32, size: f32, c
             sf.thick_line(cx - size * 0.16, cy, cx + size * 0.12, cy + size * 0.28, sw, c);
         }
         Glyph::Gear => {
-            sf.stroke_circle(cx, cy, size * 0.22, sw, c);
+            // 饱满圆环 + 8 个等距短齿
+            let sw_ring = (size * 0.14).max(1.4);
+            sf.stroke_circle(cx, cy, size * 0.25, sw_ring, c);
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::FRAC_PI_4;
                 let (dx, dy) = (a.cos(), a.sin());
-                sf.thick_line(cx + dx * size * 0.3, cy + dy * size * 0.3, cx + dx * size * 0.46, cy + dy * size * 0.46, sw, c);
+                sf.thick_line(cx + dx * size * 0.30, cy + dy * size * 0.30, cx + dx * size * 0.46, cy + dy * size * 0.46, sw_ring, c);
             }
         }
         Glyph::TrashEmpty | Glyph::TrashFull => {
@@ -3833,12 +3897,29 @@ pub fn draw_glyph(sf: &mut Surface, glyph: Glyph, cx: f32, cy: f32, size: f32, c
             }
         }
         Glyph::Moon => {
-            let outer = arc_segments(cx, cy, size * 0.38, 0.6, 5.6, 14);
-            let inner = arc_segments(cx + size * 0.2, cy - size * 0.1, size * 0.3, 5.4, 0.9, 10);
-            let mut pts = outer;
-            pts.extend(inner);
-            for w in pts.windows(2) {
-                sf.thick_line(w[0].0, w[0].1, w[1].0, w[1].1, sw, c);
+            // SDF 月牙布尔差集：外圆减去偏移内圆，平滑抗锯齿且无折线缺口
+            let r_out = size * 0.40;
+            let r_in = size * 0.34;
+            let ix = cx + size * 0.16;
+            let iy = cy - size * 0.08;
+            let (x0, y0, x1, y1) = sf.clamp_bounds(
+                (cx - r_out - 1.5).floor() as i32,
+                (cy - r_out - 1.5).floor() as i32,
+                (cx + r_out + 1.5).ceil() as i32,
+                (cy + r_out + 1.5).ceil() as i32,
+            );
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    let d_out = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r_out;
+                    let d_in = ((px - ix).powi(2) + (py - iy).powi(2)).sqrt() - r_in;
+                    let d = d_out.max(-d_in);
+                    if d < 0.5 {
+                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                        sf.blend(x, y, (c.0, c.1, c.2, c.3 * cov));
+                    }
+                }
             }
         }
         Glyph::Search => {
@@ -4647,6 +4728,128 @@ pub fn draw_gesture_glyph(surface: &mut Surface, cx: f32, cy: f32, size: f32, gl
     }
 }
 
+/// 绘制触控板三指手势示意卡片图标：圆角触控板轮廓、三指剪影、运动拖尾与方向箭头。
+pub fn draw_touchpad_gesture_glyph(
+    surface: &mut Surface,
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    glyph: TouchpadGestureGlyph,
+    accent: Rgba,
+    secondary: Rgba,
+    dark: bool,
+    scale: f32,
+) {
+    let is_horizontal = matches!(glyph, TouchpadGestureGlyph::Left | TouchpadGestureGlyph::Right);
+    let fg = if is_horizontal { accent } else { secondary };
+    let pad_bg_a = if is_horizontal {
+        if dark { 0.15 } else { 0.10 }
+    } else if dark {
+        0.14
+    } else {
+        0.08
+    };
+    let pad_border_a = if is_horizontal { 0.38 } else { 0.28 };
+    let l = cx - w * 0.5;
+    let t = cy - h * 0.5;
+    let r = cx + w * 0.5;
+    let b = cy + h * 0.5;
+    let rad = 8.0 * scale;
+
+    // 触控板圆角底框与底部物理按压区分隔细线
+    surface.fill_rrect_f(l, t, r, b, rad, (fg.0, fg.1, fg.2, pad_bg_a));
+    surface.stroke_rrect_f(l, t, r, b, rad, (1.25 * scale).max(1.0), (fg.0, fg.1, fg.2, pad_border_a));
+    let div_y = cy + h * 0.30;
+    surface.thick_line(
+        l + w * 0.14,
+        div_y,
+        r - w * 0.14,
+        div_y,
+        (0.9 * scale).max(0.9),
+        (fg.0, fg.1, fg.2, 0.20),
+    );
+
+    // 方向箭头辅助绘制（带圆头线条）
+    let sw_arrow = (2.1 * scale).max(1.5);
+    let head = 4.6 * scale;
+    let draw_arrow = |sf: &mut Surface, x0: f32, y0: f32, x1: f32, y1: f32| {
+        sf.thick_line(x0, y0, x1, y1, sw_arrow, fg);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let (ux, uy) = (dx / len, dy / len);
+        let (px, py) = (-uy, ux);
+        sf.thick_line(
+            x1,
+            y1,
+            x1 - ux * head + px * head * 0.72,
+            y1 - uy * head + py * head * 0.72,
+            sw_arrow,
+            fg,
+        );
+        sf.thick_line(
+            x1,
+            y1,
+            x1 - ux * head - px * head * 0.72,
+            y1 - uy * head - py * head * 0.72,
+            sw_arrow,
+            fg,
+        );
+    };
+
+    // 三指胶囊（中指略高出两侧，体现自然并拢的三指指尖与指腹）
+    let finger_w = (3.4 * scale).max(2.6);
+    let finger_gap = 6.2 * scale;
+    let finger_h = 9.0 * scale;
+    let draw_three_fingers = |sf: &mut Surface, fcx: f32, fcy: f32, trail_dx: f32, trail_dy: f32| {
+        for (idx, lift) in [(-1.0f32, 0.8f32), (0.0f32, -1.6f32), (1.0f32, 0.8f32)] {
+            let fx = fcx + idx * finger_gap;
+            let fy = fcy + lift * scale;
+            // 反方向渐隐拖尾短线，传达滑动轨迹
+            if trail_dx.abs() > 0.1 || trail_dy.abs() > 0.1 {
+                sf.thick_line(
+                    fx,
+                    fy,
+                    fx + trail_dx,
+                    fy + trail_dy,
+                    (1.5 * scale).max(1.1),
+                    (fg.0, fg.1, fg.2, 0.34),
+                );
+            }
+            // 下半段半透明手指剪影 + 实心指尖
+            sf.thick_line(
+                fx,
+                fy,
+                fx,
+                fy + finger_h,
+                finger_w,
+                (fg.0, fg.1, fg.2, 0.42),
+            );
+            sf.fill_circle(fx, fy, finger_w * 0.56, fg);
+        }
+    };
+
+    match glyph {
+        TouchpadGestureGlyph::Left => {
+            draw_arrow(surface, cx + w * 0.25, cy - h * 0.23, cx - w * 0.25, cy - h * 0.23);
+            draw_three_fingers(surface, cx - w * 0.06, cy + h * 0.02, 7.5 * scale, 0.0);
+        }
+        TouchpadGestureGlyph::Right => {
+            draw_arrow(surface, cx - w * 0.25, cy - h * 0.23, cx + w * 0.25, cy - h * 0.23);
+            draw_three_fingers(surface, cx + w * 0.06, cy + h * 0.02, -7.5 * scale, 0.0);
+        }
+        TouchpadGestureGlyph::Up => {
+            draw_three_fingers(surface, cx - w * 0.12, cy - h * 0.08, 0.0, 6.5 * scale);
+            draw_arrow(surface, cx + w * 0.24, cy + h * 0.14, cx + w * 0.24, cy - h * 0.24);
+        }
+        TouchpadGestureGlyph::Down => {
+            draw_three_fingers(surface, cx - w * 0.12, cy + h * 0.02, 0.0, -6.5 * scale);
+            draw_arrow(surface, cx + w * 0.24, cy - h * 0.24, cx + w * 0.24, cy + h * 0.14);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 胶囊中段和端点都应实心，覆盖奇偶像素宽度。
@@ -5169,5 +5372,55 @@ mod tests {
         sf_light.draw_icon_adaptive(&qq, 16.0, 16.0, 16.0, false, false, 0.0);
         let light_buf = unsafe { std::slice::from_raw_parts(light_dib.ptr as *const u32, 32 * 32) };
         assert_eq!(light_buf[8 * 32 + 16], light_buf[0], "浅色背景不应绘制轮廓微光");
+    }
+
+    #[test]
+    fn touchpad_gesture_glyph_and_moon_render_distinctly() {
+        let mut dib = DibTarget::default();
+        assert!(dib.ensure(96, 72));
+        let mut snaps = Vec::new();
+        for dir in [
+            TouchpadGestureGlyph::Left,
+            TouchpadGestureGlyph::Right,
+            TouchpadGestureGlyph::Up,
+            TouchpadGestureGlyph::Down,
+        ] {
+            for dark in [false, true] {
+                let mut sf = dib.surface().unwrap();
+                let bg = rgb(if dark { 0x1E1E22 } else { 0xFFFFFF }, 1.0);
+                sf.clear(bg);
+                draw_touchpad_gesture_glyph(
+                    &mut sf,
+                    48.0,
+                    36.0,
+                    66.0,
+                    48.0,
+                    dir,
+                    rgb(0x0A84FF, 1.0),
+                    rgb(0x64748B, 1.0),
+                    dark,
+                    1.0,
+                );
+                let buf = unsafe { std::slice::from_raw_parts(dib.ptr as *const u32, 96 * 72) };
+                let bg_px = buf[0];
+                assert!(buf.iter().any(|&p| p != bg_px), "触控板手势图应绘制出有效内容");
+                if !dark {
+                    snaps.push(buf.to_vec());
+                }
+            }
+        }
+        // 四个方向渲染结果应互不相同
+        for i in 0..snaps.len() {
+            for j in (i + 1)..snaps.len() {
+                assert_ne!(snaps[i], snaps[j], "触控板手势方向 {i} 与 {j} 不应相同");
+            }
+        }
+
+        // 月牙 SDF 图标渲染无 panic 且外围保持透明、月牙本体非空
+        let mut moon_buf = vec![0u32; 32 * 32];
+        let mut sf_moon = Surface { w: 32, h: 32, ptr: moon_buf.as_mut_ptr(), clip: None };
+        draw_glyph(&mut sf_moon, Glyph::Moon, 16.0, 16.0, 18.0, rgb(0xFFFFFF, 1.0));
+        assert!(moon_buf.iter().any(|&p| (p >> 24) > 200));
+        assert_eq!(moon_buf[0], 0);
     }
 }

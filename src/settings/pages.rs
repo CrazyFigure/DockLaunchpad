@@ -27,8 +27,10 @@ pub enum Row {
     Exclude,
     /// 启动台三个等宽快捷按钮共用一行
     QuickActions,
-    /// 鼠标手势说明卡片组（5 张）
+    /// 鼠标手势说明卡片组（两排 7 张）
     GestureCards,
+    /// 触控板三指手势说明卡片组（4 张）
+    TouchpadCards,
     /// 关于与更新
     About,
 }
@@ -119,20 +121,20 @@ pub fn rows(page: Page) -> Vec<Row> {
         Page::IconManager => Vec::new(),
         Page::Touchpad => vec![
             Row::Toggle(Field::Touchpad),
+            Row::Section("横滑切换（与鼠标手势共用）"),
+            Row::Toggle(Field::GestureSpaces),
+            Row::Toggle(Field::GesturesSwapLr),
             Row::Section("三指手势"),
-            Row::Info("三指左滑　切换到本屏下一个空间或应用（默认）".into()),
-            Row::Info("三指右滑　切换到本屏上一个空间或应用（默认）".into()),
-            Row::Info("三指上滑　系统手势（默认打开任务视图，所有屏幕）".into()),
-            Row::Info("三指下滑　系统手势（默认显示桌面，所有屏幕）".into()),
-            Row::Info("横滑仅作用于光标所在屏幕，沿用鼠标手势的切换模式和反转方向。关闭鼠标手势不影响触控板。".into()),
+            Row::TouchpadCards,
             Row::Button(9, "恢复本页默认设置"),
         ],
         Page::Gestures => vec![
-            Row::Section("触控手势"),
+            Row::Section("右键手势"),
             Row::Toggle(Field::GesturesEnabled),
+            Row::Slider(Field::GesturesThreshold),
+            Row::Section("横滑切换（与触控板共用）"),
             Row::Toggle(Field::GestureSpaces),
             Row::Toggle(Field::GesturesSwapLr),
-            Row::Slider(Field::GesturesThreshold),
             Row::Section("可用手势动作"),
             Row::GestureCards,
             Row::Button(9, "恢复本页默认设置"),

@@ -34,11 +34,11 @@ use crate::hotkey;
 use crate::startup;
 use crate::topbar::tray_mirror::TrayItem;
 use crate::ui::{
-    accent_from_config, draw_app_badge, draw_button, draw_gesture_glyph, draw_glyph,
-    draw_launchpad_icon, draw_scrollbar_with_state, draw_text, draw_toggle, draw_tooltip,
+    accent_from_config, draw_app_badge, draw_button, draw_gesture_glyph, draw_launchpad_icon,
+    draw_scrollbar_with_state, draw_text, draw_toggle, draw_tooltip, draw_touchpad_gesture_glyph,
     draw_wrapped_text, make_font, measure_text, measure_wrapped_text_height, palette, rgb,
     scrollbar_offset_from_y, scrollbar_thumb_rect, BtnStyle, ColorTextRenderer, DibTarget,
-    GestureGlyph, Glyph, Palette, Rgba, Surface, TextAlign,
+    GestureGlyph, Palette, Rgba, Surface, TextAlign, TouchpadGestureGlyph,
 };
 use crate::update;
 use crate::win32::{
@@ -150,6 +150,7 @@ enum Hit {
     Nav(Page),
     LpApps(AppsHit),
     GestureCard(u8),
+    TouchpadCard(u8),
     Toggle(Field),
     Choice(Field, usize),
     Slider(Field),
@@ -1238,7 +1239,8 @@ impl Dlg {
         match row {
             Row::Section(_) => self.px(30.0),
             Row::Info(text) => self.px(22.0) + measure_wrapped_text_height(dc, text, self.font_sub, (width - self.px(32.0)).max(1)),
-            Row::GestureCards => self.px(114.0),
+            Row::GestureCards => self.px(194.0),
+            Row::TouchpadCards => self.px(128.0),
             Row::QuickActions => self.px(56.0),
             // 按各自可见行数计算列表容器高度，避免托盘列表受 Dock 行数调整影响
             Row::DockList | Row::TrayList | Row::Exclude => {
@@ -1296,7 +1298,7 @@ impl Dlg {
                 if let Some(t) = card_top.take() {
                     cards.push(rc(x0, t, x1, card_bot));
                 }
-                if !matches!(row, Row::Section(_) | Row::GestureCards) {
+                if !matches!(row, Row::Section(_) | Row::GestureCards | Row::TouchpadCards) {
                     cards.push(rc(x0, y, x1, y + hgt));
                 }
             }
@@ -1540,6 +1542,10 @@ impl Dlg {
                     let rects = gesture_card_rects(g.row, self.scale);
                     rects.iter().position(|cr| inside(cr, x, y)).map(|i| Hit::GestureCard(i as u8)).unwrap_or(Hit::None)
                 }
+                Row::TouchpadCards => {
+                    let rects = touchpad_card_rects(g.row, self.scale);
+                    rects.iter().position(|cr| inside(cr, x, y)).map(|i| Hit::TouchpadCard(i as u8)).unwrap_or(Hit::None)
+                }
                 // 按钮之间的留白不触发操作。
                 Row::QuickActions => quick_buttons(g.row, self.scale).into_iter()
                     .find(|(_, _, r)| inside(r, x, y)).map_or(Hit::None, |(id, _, _)| Hit::Button(id)),
@@ -1758,6 +1764,11 @@ impl Dlg {
                 let idx = (i as usize).min(GESTURE_CARDS.len() - 1);
                 (rects[idx], GESTURE_CARDS[idx].2.to_string())
             }
+            Hit::TouchpadCard(i) => {
+                let rects = touchpad_card_rects(g.row, self.scale);
+                let idx = (i as usize).min(TOUCHPAD_CARDS.len() - 1);
+                (rects[idx], TOUCHPAD_CARDS[idx].3.to_string())
+            }
             Hit::Button(id) => (
                 quick_buttons(g.row, self.scale).into_iter()
                     .find(|&(key, _, _)| key == id).map_or(g.button, |(_, _, r)| r),
@@ -1843,6 +1854,7 @@ impl Dlg {
             (Row::Slider(a), Hit::Slider(b)) => *a == b,
             (Row::Hotkey(a), Hit::Hotkey(b)) => *a == b,
             (Row::GestureCards, Hit::GestureCard(_)) => true,
+            (Row::TouchpadCards, Hit::TouchpadCard(_)) => true,
             (Row::QuickActions, Hit::Button(b)) => QUICK_ACTIONS.iter().any(|&(id, _)| id == b),
             (Row::Button(id, _), Hit::Button(b)) => *id == b,
             (Row::Startup, Hit::Startup) => true,
@@ -2181,29 +2193,18 @@ fn rebuild_field(f: Field) -> bool {
     matches!(f, Field::DockDisplayMode | Field::TopbarDisplayMode | Field::DockEnabled | Field::TopbarEnabled)
 }
 
-fn nav_glyph(page: Page) -> Glyph {
+/// macOS 系统设置风格的侧边栏彩色渐变徽章底色（上浅下深增强立体质感）。
+fn nav_badge_colors(page: Page) -> (Rgba, Rgba) {
     match page {
-        Page::Dock => Glyph::ControlCenter,
-        Page::Topbar => Glyph::Sun,
-        Page::Launchpad => Glyph::AppGrid,
-        Page::IconManager => Glyph::Folder,
-        Page::Appearance => Glyph::Moon,
-        _ => Glyph::Gear,
-    }
-}
-
-/// macOS 系统设置风格的侧边栏彩色小图标底色。
-fn nav_badge_color(page: Page) -> Rgba {
-    match page {
-        Page::General => rgb(0x8E8E93, 1.0),
-        Page::Dock => rgb(0x007AFF, 1.0),
-        Page::Topbar => rgb(0x5856D6, 1.0),
-        Page::Launchpad => rgb(0x34C759, 1.0),
-        Page::IconManager => rgb(0x00A89D, 1.0),
-        Page::Touchpad => rgb(0x3478CC, 1.0),
-        Page::Gestures => rgb(0xFF9500, 1.0),
-        Page::Appearance => rgb(0xAF52DE, 1.0),
-        Page::About => rgb(0x32ADE6, 1.0),
+        Page::General => (rgb(0x9A9AA0, 1.0), rgb(0x74747A, 1.0)),
+        Page::Dock => (rgb(0x2894FF, 1.0), rgb(0x0066E6, 1.0)),
+        Page::Topbar => (rgb(0x7371EE, 1.0), rgb(0x4E4BC9, 1.0)),
+        Page::Launchpad => (rgb(0x45D66B, 1.0), rgb(0x24AF47, 1.0)),
+        Page::IconManager => (rgb(0x1AC4B8, 1.0), rgb(0x009188, 1.0)),
+        Page::Gestures => (rgb(0xFFA924, 1.0), rgb(0xEB7C00, 1.0)),
+        Page::Touchpad => (rgb(0x3695F5, 1.0), rgb(0x1762C4, 1.0)),
+        Page::Appearance => (rgb(0xC26AEF, 1.0), rgb(0x953AC4, 1.0)),
+        Page::About => (rgb(0x46BFFA, 1.0), rgb(0x1890D4, 1.0)),
     }
 }
 
@@ -2219,11 +2220,82 @@ fn accent_dot_color(idx: usize) -> Option<Rgba> {
     }
 }
 
-fn draw_about_icon(sf: &mut Surface, cx: f32, cy: f32, s: f32, c: Rgba) {
-    let sw = (1.6 * s).max(1.1);
-    sf.stroke_circle(cx, cy, 6.6 * s, sw, c);
-    sf.fill_circle(cx, cy - 3.0 * s, 1.1 * s, c);
-    sf.thick_line(cx, cy - 0.2 * s, cx, cy + 3.4 * s, sw, c);
+/// 统一绘制侧栏各标签页的白色矢量图标，保证几何比例、线条粗细与识别度一致。
+fn draw_nav_icon(sf: &mut Surface, page: Page, cx: f32, cy: f32, s: f32) {
+    let white = rgb(0xFFFFFF, 0.96);
+    let soft = rgb(0xFFFFFF, 0.36);
+    let sw = (1.35 * s).max(1.0);
+    match page {
+        Page::General => {
+            // 饱满对称齿轮：加粗内环 + 8 个等距圆头齿
+            let ring_sw = (1.65 * s).max(1.2);
+            sf.stroke_circle(cx, cy, 3.2 * s, ring_sw, white);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (dx, dy) = (a.cos(), a.sin());
+                sf.thick_line(cx + dx * 3.9 * s, cy + dy * 3.9 * s, cx + dx * 5.8 * s, cy + dy * 5.8 * s, ring_sw, white);
+            }
+        }
+        Page::Dock => {
+            // 屏幕外框 + 底部实体 Dock 胶囊与 3 个迷你应用方块
+            sf.stroke_rrect_f(cx - 6.8 * s, cy - 5.2 * s, cx + 6.8 * s, cy + 5.2 * s, 2.3 * s, sw, white);
+            sf.fill_rrect_f(cx - 4.8 * s, cy + 2.2 * s, cx + 4.8 * s, cy + 4.0 * s, 0.9 * s, white);
+            for dx in [-2.6f32, 0.0f32, 2.6f32] {
+                sf.fill_rrect_f(cx + (dx - 0.85) * s, cy - 0.2 * s, cx + (dx + 0.85) * s, cy + 1.5 * s, 0.45 * s, white);
+            }
+        }
+        Page::Topbar => {
+            // 屏幕外框 + 顶部实体菜单栏色条 + 柔和底部内容占位
+            sf.stroke_rrect_f(cx - 6.8 * s, cy - 5.2 * s, cx + 6.8 * s, cy + 5.2 * s, 2.3 * s, sw, white);
+            sf.fill_rrect_f(cx - 5.6 * s, cy - 4.0 * s, cx + 5.6 * s, cy - 1.9 * s, 0.8 * s, white);
+            sf.fill_rrect_f(cx - 3.8 * s, cy + 0.3 * s, cx + 3.8 * s, cy + 2.7 * s, 0.8 * s, soft);
+        }
+        Page::Launchpad => {
+            // 3×3 清晰圆角小方块网格
+            let sz = 2.6 * s;
+            let step = 4.0 * s;
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    let bx = cx + col as f32 * step;
+                    let by = cy + row as f32 * step;
+                    sf.fill_rrect_f(bx - sz * 0.5, by - sz * 0.5, bx + sz * 0.5, by + sz * 0.5, 0.75 * s, white);
+                }
+            }
+        }
+        Page::IconManager => {
+            // 浮点对齐的文件夹图标
+            sf.fill_rrect_f(cx - 6.0 * s, cy - 4.6 * s, cx - 0.6 * s, cy - 1.8 * s, 1.3 * s, rgb(0xFFFFFF, 0.82));
+            sf.fill_rrect_f(cx - 6.2 * s, cy - 2.6 * s, cx + 6.2 * s, cy + 4.8 * s, 1.8 * s, white);
+        }
+        Page::Gestures => {
+            // 清晰白色鼠标轮廓：圆润机身 + 滚轮胶囊 + 按键分隔线
+            sf.fill_rrect_f(cx - 4.5 * s, cy - 6.0 * s, cx + 4.5 * s, cy + 6.0 * s, 4.4 * s, rgb(0xFFFFFF, 0.16));
+            sf.stroke_rrect_f(cx - 4.5 * s, cy - 6.0 * s, cx + 4.5 * s, cy + 6.0 * s, 4.4 * s, sw, white);
+            sf.thick_line(cx - 3.6 * s, cy - 0.8 * s, cx + 3.6 * s, cy - 0.8 * s, (1.0 * s).max(0.9), rgb(0xFFFFFF, 0.62));
+            sf.fill_rrect_f(cx - 0.9 * s, cy - 4.3 * s, cx + 0.9 * s, cy - 1.9 * s, 0.9 * s, white);
+        }
+        Page::Touchpad => {
+            // 清晰白色触控板轮廓：横向圆角底板 + 底部按键分隔线 + 上半区三指圆点
+            sf.fill_rrect_f(cx - 6.8 * s, cy - 5.2 * s, cx + 6.8 * s, cy + 5.2 * s, 2.3 * s, rgb(0xFFFFFF, 0.16));
+            sf.stroke_rrect_f(cx - 6.8 * s, cy - 5.2 * s, cx + 6.8 * s, cy + 5.2 * s, 2.3 * s, sw, white);
+            sf.thick_line(cx - 5.4 * s, cy + 2.3 * s, cx + 5.4 * s, cy + 2.3 * s, (0.95 * s).max(0.9), rgb(0xFFFFFF, 0.62));
+            sf.thick_line(cx, cy + 2.3 * s, cx, cy + 4.5 * s, (0.95 * s).max(0.9), rgb(0xFFFFFF, 0.62));
+            for (dx, dy) in [(-2.6f32, -0.9f32), (0.0f32, -1.7f32), (2.6f32, -0.9f32)] {
+                sf.fill_circle(cx + dx * s, cy + dy * s, (1.15 * s).max(0.95), white);
+            }
+        }
+        Page::Appearance => {
+            // macOS 风格半填充对比度圆环
+            sf.stroke_circle(cx, cy, 5.6 * s, sw, white);
+            sf.fill_half_circle_left(cx, cy, 5.1 * s, white);
+        }
+        Page::About => {
+            // 居中圆圈 i
+            sf.stroke_circle(cx, cy, 5.7 * s, sw, white);
+            sf.fill_circle(cx, cy - 2.6 * s, (0.95 * s).max(0.85), white);
+            sf.thick_line(cx, cy - 0.2 * s, cx, cy + 3.0 * s, (1.45 * s).max(1.1), white);
+        }
+    }
 }
 
 fn sep_color(p: &Palette) -> Rgba {
@@ -2412,7 +2484,7 @@ fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
         } else if hov {
             sf.fill_rrect(r, 8.0 * s, (p.text.0, p.text.1, p.text.2, 0.06));
         }
-        // 仿 macOS 系统设置：左侧彩色圆角徽章底块 + 白色图标
+        // 仿 macOS 系统设置：左侧彩色渐变圆角徽章底块 + 白色清晰图标
         let cy = (r.top + r.bottom) as f32 * 0.5;
         let bsz = 22.0 * s;
         let icx = r.left as f32 + 10.0 * s + bsz * 0.5;
@@ -2422,15 +2494,10 @@ fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
             (icx + bsz * 0.5).round() as i32,
             (cy + bsz * 0.5).round() as i32,
         );
-        sf.fill_rrect(&badge, 6.0 * s, nav_badge_color(page));
-        let white = rgb(0xFFFFFF, 0.96);
-        if page == Page::About {
-            draw_about_icon(sf, icx, cy, s * 0.82, white);
-        } else if matches!(page, Page::Gestures | Page::Touchpad) {
-            draw_gesture_glyph(sf, icx, cy, 13.5 * s, GestureGlyph::UpDown, s);
-        } else {
-            draw_glyph(sf, nav_glyph(page), icx, cy, 12.5 * s, white);
-        }
+        let (grad_top, grad_bot) = nav_badge_colors(page);
+        sf.fill_rrect_vgrad(&badge, 6.0 * s, grad_top, grad_bot);
+        sf.stroke_rrect(&badge, 6.0 * s, s.max(1.0), (1.0, 1.0, 1.0, 0.16));
+        draw_nav_icon(sf, page, icx, cy, s);
         let tc = if active { p.accent } else { p.text };
         draw_text(dc, NAV[i].1, dlg.font_nav, &rc(r.left + dlg.px(40.0), r.top, r.right - dlg.px(8.0), r.bottom), tc, TextAlign::Left, true, false);
         focus_ring(dlg, sf, Hit::Nav(page), *r, s);
@@ -2617,6 +2684,7 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
             focus_ring(dlg, sf, Hit::Hotkey(*f), g.badge, s);
         }
         Row::GestureCards => paint_gesture_cards(dlg, sf, dc, &g),
+        Row::TouchpadCards => paint_touchpad_cards(dlg, sf, dc, &g),
         Row::QuickActions => {
             for (id, text, rect) in quick_buttons(g.row, s) {
                 let hit = Hit::Button(id);
@@ -2639,25 +2707,31 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
     }
 }
 
-// 卡片只标明动作类别，反转方向时仍与实际操作一致。
+// 卡片只标明动作类别，反转方向时仍与实际操作一致；UpDown 为「倒V」（∧），DownUp 为「V」（∨）。
 const GESTURE_CARDS: [(GestureGlyph, &str, &str); 7] = [
     (GestureGlyph::Left, "左滑\n向前切换", "按住右键向左滑动，默认前进"),
     (GestureGlyph::Right, "右滑\n向后切换", "按住右键向右滑动，默认返回"),
     (GestureGlyph::DownLeft, "下左折\n切换桌面", "按住右键先向下再向左滑动，默认切到右侧桌面"),
     (GestureGlyph::DownRight, "下右折\n切换桌面", "按住右键先向下再向右滑动，默认切到左侧桌面"),
     (GestureGlyph::Up, "上滑\n切换窗口", "按住右键上滑打开窗口切换器"),
-    (GestureGlyph::UpDown, "上下\n启动台", "按住右键先上后下滑动，打开或收起启动台"),
-    (GestureGlyph::DownUp, "下上\n任务视图", "按住右键先下后上滑动，打开 Windows 任务视图"),
+    (GestureGlyph::UpDown, "倒V\n启动台", "按住右键画倒V（先上后下），打开或收起启动台"),
+    (GestureGlyph::DownUp, "V\n任务视图", "按住右键画V（先下后上），打开 Windows 任务视图"),
 ];
 
-/// 命中区域和绘制共用同一份等分布局，避免缩放取整误差集中到最后一项。
+/// 按 4 列 × 2 排等宽网格计算鼠标手势卡片矩形，两排各列严格对齐。
 fn gesture_card_rects(row: RECT, scale: f32) -> [RECT; GESTURE_CARDS.len()] {
     let gap = (8.0 * scale).round() as i32;
-    let n = GESTURE_CARDS.len() as i32;
-    let span = row.right - row.left + gap;
+    let cols = 4usize;
+    let span_x = row.right - row.left + gap;
+    let total_h = (row.bottom - row.top).max(1);
+    let top_h = (total_h - gap) / 2;
+    let row_y = [(row.top, row.top + top_h), (row.top + top_h + gap, row.bottom)];
+    let col_x = |k: usize| row.left + k as i32 * span_x / cols as i32;
     std::array::from_fn(|i| {
-        let x = |k: usize| row.left + k as i32 * span / n;
-        rc(x(i), row.top, x(i + 1) - gap, row.bottom)
+        let r_idx = i / cols;
+        let c_idx = i % cols;
+        let (yt, yb) = row_y[r_idx];
+        rc(col_x(c_idx), yt, col_x(c_idx + 1) - gap, yb)
     })
 }
 
@@ -2679,16 +2753,100 @@ fn paint_gesture_cards(dlg: &Dlg, sf: &mut Surface, dc: HDC, g: &Geom) {
         sf.fill_rrect(r, 10.0 * s, bg);
         sf.stroke_rrect(r, 10.0 * s, s.max(1.0), sep_color(p));
         let cx = (r.left + r.right) as f32 * 0.5;
-        let cy = r.top as f32 + 34.0 * s;
-        let badge_r = 18.0 * s;
+        let cy = r.top as f32 + 28.0 * s;
+        let badge_r = 16.0 * s;
         sf.fill_circle(cx, cy, badge_r, accent_alpha(p, dlg.dark, 0.18));
-        draw_gesture_glyph(sf, cx, cy, 24.0 * s, GESTURE_CARDS[i].0, s);
-        let tr = rc(r.left + dlg.px(6.0), r.top + dlg.px(58.0), r.right - dlg.px(6.0), r.bottom - dlg.px(8.0));
-        // draw_text 使用单行模式，分别居中绘制手势名和动作名。
+        draw_gesture_glyph(sf, cx, cy, 21.0 * s, GESTURE_CARDS[i].0, s);
+        let tr = rc(r.left + dlg.px(8.0), r.top + dlg.px(48.0), r.right - dlg.px(8.0), r.bottom - dlg.px(6.0));
+        // draw_text 使用单行模式，第一行突出手势名称，第二行辅助标明动作。
         let mid = (tr.top + tr.bottom) / 2;
-        for (line, rect) in GESTURE_CARDS[i].1.lines().zip([RECT { bottom: mid, ..tr }, RECT { top: mid, ..tr }]) {
-            draw_text(dc, line, dlg.font_sub, &rect, p.text, TextAlign::Center, false, false);
+        for (line_idx, (line, rect)) in GESTURE_CARDS[i]
+            .1
+            .lines()
+            .zip([RECT { bottom: mid, ..tr }, RECT { top: mid, ..tr }])
+            .enumerate()
+        {
+            let (font, col) = if line_idx == 0 { (dlg.font_body, p.text) } else { (dlg.font_sub, p.text_secondary) };
+            draw_text(dc, line, font, &rect, col, TextAlign::Center, false, false);
         }
+    }
+}
+
+/// 触控板三指手势说明卡片数据（图示 + 手势名 + 动作名 + 100ms 悬浮提示）。
+const TOUCHPAD_CARDS: [(TouchpadGestureGlyph, &str, &str, &str); 4] = [
+    (
+        TouchpadGestureGlyph::Left,
+        "三指左滑",
+        "向前切换",
+        "三指在触控板向左滑动，仅在光标所在屏幕切换（默认下一个空间或应用；关闭鼠标手势不影响触控板）",
+    ),
+    (
+        TouchpadGestureGlyph::Right,
+        "三指右滑",
+        "向后切换",
+        "三指在触控板向右滑动，仅在光标所在屏幕切换（默认上一个空间或应用；关闭鼠标手势不影响触控板）",
+    ),
+    (
+        TouchpadGestureGlyph::Up,
+        "三指上滑",
+        "系统 · 任务视图",
+        "保留 Windows 系统默认手势，打开所有屏幕的任务视图",
+    ),
+    (
+        TouchpadGestureGlyph::Down,
+        "三指下滑",
+        "系统 · 显示桌面",
+        "保留 Windows 系统默认手势，显示所有屏幕桌面",
+    ),
+];
+
+/// 按单排 4 列等宽计算触控板三指手势卡片矩形。
+fn touchpad_card_rects(row: RECT, scale: f32) -> [RECT; TOUCHPAD_CARDS.len()] {
+    let gap = (10.0 * scale).round() as i32;
+    let n = TOUCHPAD_CARDS.len() as i32;
+    let span = row.right - row.left + gap;
+    std::array::from_fn(|i| {
+        let x = |k: usize| row.left + k as i32 * span / n;
+        rc(x(i), row.top, x(i + 1) - gap, row.bottom)
+    })
+}
+
+/// 绘制触控板三指手势图文卡片组，具备 Hover/Pressed 状态反馈。
+fn paint_touchpad_cards(dlg: &Dlg, sf: &mut Surface, dc: HDC, g: &Geom) {
+    let s = dlg.scale;
+    let p = &dlg.pal;
+    let rects = touchpad_card_rects(g.row, s);
+    for (i, r) in rects.iter().enumerate() {
+        let hit = Hit::TouchpadCard(i as u8);
+        let hov = dlg.hover == hit;
+        let prs = dlg.pressed == hit;
+        let bg = if prs {
+            accent_alpha(p, dlg.dark, 0.16)
+        } else if hov {
+            p.card_hover
+        } else {
+            p.card
+        };
+        sf.fill_rrect(r, 10.0 * s, bg);
+        sf.stroke_rrect(r, 10.0 * s, s.max(1.0), sep_color(p));
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = r.top as f32 + 44.0 * s;
+        draw_touchpad_gesture_glyph(
+            sf,
+            cx,
+            cy,
+            66.0 * s,
+            48.0 * s,
+            TOUCHPAD_CARDS[i].0,
+            p.accent,
+            p.text_secondary,
+            dlg.dark,
+            s,
+        );
+        let tr = rc(r.left + dlg.px(8.0), r.top + dlg.px(74.0), r.right - dlg.px(8.0), r.bottom - dlg.px(8.0));
+        let mid = (tr.top + tr.bottom) / 2;
+        draw_text(dc, TOUCHPAD_CARDS[i].1, dlg.font_body, &RECT { bottom: mid, ..tr }, p.text, TextAlign::Center, false, false);
+        draw_text(dc, TOUCHPAD_CARDS[i].2, dlg.font_sub, &RECT { top: mid, ..tr }, p.text_secondary, TextAlign::Center, false, false);
     }
 }
 
@@ -3681,35 +3839,106 @@ mod tests {
             assert!(dlg.target.ensure(1, 1));
             let rows = pages::rows(Page::Touchpad);
             assert_eq!(rows.first(), Some(&Row::Toggle(Field::Touchpad)));
+            assert!(rows.contains(&Row::Toggle(Field::GestureSpaces)));
+            assert!(rows.contains(&Row::Toggle(Field::GesturesSwapLr)));
+            assert!(rows.contains(&Row::TouchpadCards));
             let height: i32 = rows.iter().map(|r| dlg.row_height(dlg.dc(), r, dlg.px(638.0)) + dlg.px(10.0)).sum();
-            assert!(height <= dlg.px(520.0));
+            assert!(height <= dlg.px(520.0), "scale={scale}, height={height}");
             let (width, _) = measure_text(dlg.dc(), Page::Touchpad.title(), dlg.font_nav);
             assert!(width > 0 && width < dlg.px(128.0));
+
+            let row = rc(0, 0, dlg.px(638.0), dlg.px(128.0));
+            assert!(dlg.target.ensure(row.right, row.bottom));
+            let mut sf = dlg.target.surface().unwrap();
+            paint_touchpad_cards(&dlg, &mut sf, dlg.dc(), &Geom { row, ..Default::default() });
+            let cards = touchpad_card_rects(row, scale);
+            assert_eq!(cards.last().unwrap().right, row.right);
+            assert!(cards.windows(2).all(|pair| pair[0].right < pair[1].left));
+            for (card, (_, title, subtitle, _)) in cards.iter().zip(TOUCHPAD_CARDS) {
+                let (w1, h1) = measure_text(dlg.dc(), title, dlg.font_body);
+                let (w2, h2) = measure_text(dlg.dc(), subtitle, dlg.font_sub);
+                let max_w = card.right - card.left - dlg.px(8.0) * 2;
+                assert!(w1 > 0 && w1 <= max_w, "scale={scale}, title={title}");
+                assert!(w2 > 0 && w2 <= max_w, "scale={scale}, subtitle={subtitle}");
+                assert!(h1 > 0 && h1 <= dlg.px(24.0) && h2 > 0 && h2 <= dlg.px(24.0));
+            }
             dlg.dispose();
         }
     }
 
     #[test]
     fn gesture_cards_fit_at_common_scales() {
+        assert_eq!(GESTURE_CARDS[5].1, "倒V\n启动台");
+        assert_eq!(GESTURE_CARDS[6].1, "V\n任务视图");
         // 默认窗口宽 880dp，扣除侧栏和两侧留白后可用 638dp。
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let mut dlg = Dlg::new(std::ptr::null_mut(), scale, &Config::default());
             dlg.rebuild_fonts();
-            let row = rc(0, 0, dlg.px(638.0), dlg.px(114.0));
+            let row = rc(0, 0, dlg.px(638.0), dlg.px(194.0));
             assert!(dlg.target.ensure(row.right, row.bottom));
             let mut sf = dlg.target.surface().unwrap();
             paint_gesture_cards(&dlg, &mut sf, dlg.dc(), &Geom { row, ..Default::default() });
             let cards = gesture_card_rects(row, scale);
-            assert_eq!(cards.last().unwrap().right, row.right);
-            assert!(cards.windows(2).all(|pair| pair[0].right < pair[1].left));
+            // 两排 4 列对齐：前 4 张在第一排且末张对齐右边界，后 3 张在第二排并与前三列对齐
+            assert_eq!(cards[3].right, row.right);
+            assert!(cards[0..4].windows(2).all(|pair| pair[0].right < pair[1].left));
+            assert!(cards[4..7].windows(2).all(|pair| pair[0].right < pair[1].left));
+            assert!(cards[0].bottom < cards[4].top);
+            for col in 0..3 {
+                assert_eq!(cards[col].left, cards[4 + col].left);
+                assert_eq!(cards[col].right, cards[4 + col].right);
+            }
             for (card, (_, label, _)) in cards.iter().zip(GESTURE_CARDS) {
-                for line in label.lines() {
-                    let (w, h) = measure_text(dlg.dc(), line, dlg.font_sub);
-                    assert!(w > 0 && w <= card.right - card.left - dlg.px(6.0) * 2);
+                for (line_idx, line) in label.lines().enumerate() {
+                    let font = if line_idx == 0 { dlg.font_body } else { dlg.font_sub };
+                    let (w, h) = measure_text(dlg.dc(), line, font);
+                    assert!(w > 0 && w <= card.right - card.left - dlg.px(8.0) * 2);
                     assert!(h > 0 && h <= dlg.px(24.0));
                 }
             }
+            let page_rows = pages::rows(Page::Gestures);
+            let total_h: i32 = page_rows.iter().map(|r| dlg.row_height(dlg.dc(), r, dlg.px(638.0)) + dlg.px(4.0)).sum();
+            assert!(total_h <= dlg.px(544.0), "scale={scale}, total_h={total_h}");
             dlg.destroy_fonts();
+        }
+    }
+
+    #[test]
+    fn nav_icons_render_distinctly_for_all_pages() {
+        for scale in [1.0f32, 1.5] {
+            let sz = (32.0 * scale).round() as usize;
+            let mut dib = DibTarget::default();
+            assert!(dib.ensure(sz as i32, sz as i32));
+            let mut snaps = Vec::new();
+            for (page, _) in NAV {
+                let mut sf = dib.surface().unwrap();
+                sf.clear(rgb(0xF2F2F7, 1.0));
+                let bsz = 22.0 * scale;
+                let cx = sz as f32 * 0.5;
+                let cy = sz as f32 * 0.5;
+                let badge = rc(
+                    (cx - bsz * 0.5).round() as i32,
+                    (cy - bsz * 0.5).round() as i32,
+                    (cx + bsz * 0.5).round() as i32,
+                    (cy + bsz * 0.5).round() as i32,
+                );
+                let (top, bot) = nav_badge_colors(page);
+                sf.fill_rrect_vgrad(&badge, 6.0 * scale, top, bot);
+                draw_nav_icon(&mut sf, page, cx, cy, scale);
+                let buf = unsafe { std::slice::from_raw_parts(dib.ptr as *const u32, sz * sz) };
+                // 每个徽章内部都应存在明亮的白色前景图标像素
+                let has_white = buf.iter().any(|&p| {
+                    let r = (p >> 16) & 0xFF;
+                    let g = (p >> 8) & 0xFF;
+                    let b = p & 0xFF;
+                    r > 235 && g > 235 && b > 235
+                });
+                assert!(has_white, "导航图标缺少清晰白色前景: page={page:?}, scale={scale}");
+                snaps.push((page, buf.to_vec()));
+            }
+            let gestures_buf = &snaps.iter().find(|(p, _)| *p == Page::Gestures).unwrap().1;
+            let touchpad_buf = &snaps.iter().find(|(p, _)| *p == Page::Touchpad).unwrap().1;
+            assert_ne!(gestures_buf, touchpad_buf, "鼠标手势与触控板手势侧栏图标必须明显区分");
         }
     }
 
