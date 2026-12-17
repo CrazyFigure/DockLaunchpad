@@ -24,10 +24,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// 默认弹出延迟（ms）：对应设置页「默认」档位。
 pub const DEFAULT_SHOW_DELAY_MS: u32 = 40;
 
-/// 早期配置缺少延迟时按旧默认档读取，随后与显式保存的旧档位一起迁移。
-fn legacy_show_delay_ms() -> u32 {
-    80
-}
+/// 默认隐藏延迟（ms）：对应设置页「默认」档位。
+pub const DEFAULT_HIDE_DELAY_MS: u32 = 250;
 
 /// 默认底部间距（dp）：对应设置页「紧凑」档位。
 pub const DEFAULT_BOTTOM_OFFSET_DP: i32 = 6;
@@ -216,12 +214,11 @@ pub struct DockCfg {
     /// smart_maximized | always | auto
     pub hide_mode: String,
     pub trigger_edge_px: i32,
-    #[serde(default = "legacy_show_delay_ms")]
     pub show_delay_ms: u32,
-    /// 新旧档位共用 40 和 80 两个数值，记录迁移状态以免重启后再次提速。
-    #[serde(default)]
-    pub show_delay_migrated: bool,
     pub hide_delay_ms: u32,
+    /// 独立于旧版弹出档位迁移，缺少此标记的配置需要重置两项延迟。
+    #[serde(default)]
+    pub delay_defaults_migrated: bool,
     pub bottom_offset_dp: i32,
     pub icon_size_dp: i32,
     pub icon_gap_dp: i32,
@@ -247,8 +244,8 @@ impl Default for DockCfg {
             hide_mode: "smart_maximized".into(),
             trigger_edge_px: 3,
             show_delay_ms: DEFAULT_SHOW_DELAY_MS,
-            show_delay_migrated: true,
-            hide_delay_ms: 250,
+            hide_delay_ms: DEFAULT_HIDE_DELAY_MS,
+            delay_defaults_migrated: true,
             bottom_offset_dp: DEFAULT_BOTTOM_OFFSET_DP,
             icon_size_dp: 48,
             icon_gap_dp: 8,
@@ -274,15 +271,11 @@ impl DockCfg {
             self.hide_mode = "smart_maximized".into();
         }
         self.trigger_edge_px = self.trigger_edge_px.clamp(1, 12);
-        // 保留用户选择的档位，立即弹出和手工配置的非预设数值不调整。
-        if !self.show_delay_migrated {
-            self.show_delay_ms = match self.show_delay_ms {
-                40 => 20,
-                80 => DEFAULT_SHOW_DELAY_MS,
-                120 => 80,
-                ms => ms,
-            };
-            self.show_delay_migrated = true;
+        // 升级时统一恢复默认档，之后保留用户重新选择的延迟。
+        if !self.delay_defaults_migrated {
+            self.show_delay_ms = DEFAULT_SHOW_DELAY_MS;
+            self.hide_delay_ms = DEFAULT_HIDE_DELAY_MS;
+            self.delay_defaults_migrated = true;
         }
         self.show_delay_ms = self.show_delay_ms.min(2000);
         self.hide_delay_ms = self.hide_delay_ms.min(2000);
@@ -998,8 +991,16 @@ impl Store {
     /// 读取配置；主文件损坏时回退 .bak，再回退默认值，并限域归一化。
     pub fn load_config(&self) -> Config {
         let p = self.config_path();
-        read_json::<Config>(&p, "配置")
-            .or_else(|| read_json::<Config>(&bak_of(&p), "配置备份"))
+        // 仅在主配置读取成功时写回迁移结果，避免损坏的主文件覆盖有效备份。
+        if let Some(config) = read_json::<Config>(&p, "配置") {
+            let reset_delays = !config.dock.delay_defaults_migrated;
+            let config = config.normalized();
+            if reset_delays {
+                let _ = self.save_config(&config);
+            }
+            return config;
+        }
+        read_json::<Config>(&bak_of(&p), "配置备份")
             .unwrap_or_default()
             .normalized()
     }

@@ -560,23 +560,30 @@ mod tests {
     }
 
     #[test]
-    fn dock_show_delay_preserves_the_selected_preset_across_upgrades() {
-        let mut cfg = Config::default();
-        for (idx, (old, new)) in [(0, 0), (40, 20), (80, 40), (120, 80)].into_iter().enumerate() {
-            Field::ShowDelay.set_choice(&mut cfg, idx);
-            assert_eq!(cfg.dock.show_delay_ms, new);
-            let legacy = serde_json::json!({"dock": {"show_delay_ms": old, "hide_delay_ms": 500}});
-            let upgraded = serde_json::from_value::<Config>(legacy).unwrap().normalized();
-            let saved = serde_json::to_string(&upgraded).unwrap();
-            let loaded = serde_json::from_str::<Config>(&saved).unwrap().normalized();
-            assert_eq!(loaded.dock.show_delay_ms, new);
-            assert_eq!(loaded.dock.hide_delay_ms, 500);
-            assert_eq!(Field::ShowDelay.get_choice(&loaded).unwrap().0, idx);
-        }
-        Field::ShowDelay.set_from(&mut cfg, &Config::default());
-        assert_eq!(cfg.dock.show_delay_ms, 40);
-        for (json, expected) in [(r#"{"dock":{}}"#, 40), (r#"{"dock":{"show_delay_ms":65}}"#, 65)] {
-            assert_eq!(serde_json::from_str::<Config>(json).unwrap().normalized().dock.show_delay_ms, expected);
+    fn dock_delays_reset_to_default_only_once_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::config::Store::new(dir.path().to_path_buf());
+        // 覆盖旧档位、已做过弹出延迟迁移的配置和手工设置的数值。
+        for legacy in [
+            r#"{"dock":{"show_delay_ms":120,"hide_delay_ms":500}}"#,
+            r#"{"dock":{"show_delay_migrated":true,"show_delay_ms":0,"hide_delay_ms":800}}"#,
+            r#"{"dock":{"show_delay_ms":65,"hide_delay_ms":333}}"#,
+        ] {
+            std::fs::write(store.config_path(), legacy).unwrap();
+            let mut cfg = store.load_config();
+            assert_eq!((cfg.dock.show_delay_ms, cfg.dock.hide_delay_ms), (40, 250));
+            for field in [Field::ShowDelay, Field::HideDelay] {
+                let (selected, options) = field.get_choice(&cfg).unwrap();
+                assert_eq!(options[selected].1, "默认");
+            }
+            // 首次读取即写回标记，之后重新选档并重启应保留新值。
+            let saved: Config = serde_json::from_slice(&std::fs::read(store.config_path()).unwrap()).unwrap();
+            assert!(saved.dock.delay_defaults_migrated);
+            Field::ShowDelay.set_choice(&mut cfg, 0);
+            Field::HideDelay.set_choice(&mut cfg, 3);
+            assert!(store.save_config(&cfg));
+            let loaded = store.load_config();
+            assert_eq!((loaded.dock.show_delay_ms, loaded.dock.hide_delay_ms), (0, 800));
         }
     }
 
