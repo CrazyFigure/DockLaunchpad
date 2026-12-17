@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.5.0" processorArchitecture="amd64" name="CrazyFigure.DockLaunchpad" type="win32"/>
+  <assemblyIdentity version="0.1.6.0" processorArchitecture="amd64" name="CrazyFigure.DockLaunchpad" type="win32"/>
   <description>DockLaunchpad - macOS 风格 Dock、顶部菜单栏与启动台</description>
   <dependency>
     <dependentAssembly>
