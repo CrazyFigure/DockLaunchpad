@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
+    MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_D, VK_DOWN, VK_ESCAPE, VK_LWIN, VK_RETURN, VK_RWIN, VK_UP,
 };
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIIF_INFO, NIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -4748,14 +4748,13 @@ impl App {
                 }
             }
             M_SHOW_DESKTOP => {
-                // 最小化当前已枚举的所有普通应用窗口，等效显示桌面
-                let snap = monitor::snapshot();
-                for w in snap.windows {
-                    if !w.minimized {
-                        unsafe {
-                            let _ = ShowWindow(w.hwnd, SW_MINIMIZE);
-                        }
-                    }
+                // 菜单已收起，由系统处理 Win+D，保留桌面切换和还原顺序，避免逐窗同步最小化。
+                // 按住 Ctrl 时 Win+Ctrl+D 会新建虚拟桌面，也不能释放用户正在按住的 Win 键。
+                if hotkey::current_mods() != 0 {
+                    return;
+                }
+                if !hotkey::send_chord(VK_LWIN, VK_D, 0) {
+                    crate::log::log("发送 Win+D 失败");
                 }
             }
             M_OPEN_FILE_MANAGER => {

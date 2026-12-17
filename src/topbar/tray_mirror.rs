@@ -23,9 +23,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEINPUT,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    VIRTUAL_KEY, VK_B, VK_LWIN,
+    VK_B, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CopyIcon, FindWindowExW, GetAncestor, GetClassLongPtrW, GetCursorPos,
@@ -2159,22 +2159,6 @@ fn invoke_element(element: &IUIAutomationElement) -> bool {
     }
 }
 
-/// 一次发送组合键的按下和释放事件，以保持修饰键状态完整。
-#[allow(dead_code)]
-fn send_chord(modifier: VIRTUAL_KEY, action: VIRTUAL_KEY) -> bool {
-    let key = |vk: VIRTUAL_KEY, flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT {
-            wVk: vk, dwFlags: flags,
-            dwExtraInfo: tray_popup::TRAY_INPUT_EXTRA_INFO,
-            ..Default::default()
-        } },
-    };
-    let down = KEYBD_EVENT_FLAGS(0);
-    let input = [key(modifier, down), key(action, down), key(action, KEYEVENTF_KEYUP), key(modifier, KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) as usize == input.len() }
-}
-
 fn wait_until(test: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_millis(500);
     while !test() && Instant::now() < deadline {
@@ -2444,7 +2428,7 @@ fn invoke(
     }
     if !surface_on_screen(tray) {
         // 仅显式点击时唤出系统自动隐藏的托盘，后台刷新不触发键盘输入。
-        let _ = send_chord(VK_LWIN, VK_B);
+        let _ = crate::hotkey::send_chord(VK_LWIN, VK_B, tray_popup::TRAY_INPUT_EXTRA_INFO);
         let _ = wait_until_timeout(Some(cancel), Duration::from_millis(350), || surface_on_screen(tray));
     }
     if let Some(cover) = reveal.as_ref().and_then(|display| display.cover.as_ref()) {

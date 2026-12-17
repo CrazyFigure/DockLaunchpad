@@ -94,6 +94,21 @@ impl HotkeySpec {
     }
 }
 
+/// 一次发送组合键的按下和释放事件，以保持修饰键状态完整。
+pub(crate) fn send_chord(modifier: VIRTUAL_KEY, action: VIRTUAL_KEY, extra_info: usize) -> bool {
+    let key = |vk: VIRTUAL_KEY, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT {
+            wVk: vk, dwFlags: flags,
+            dwExtraInfo: extra_info,
+            ..Default::default()
+        } },
+    };
+    let down = KEYBD_EVENT_FLAGS(0);
+    let input = [key(modifier, down), key(action, down), key(action, KEYEVENTF_KEYUP), key(modifier, KEYEVENTF_KEYUP)];
+    unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) as usize == input.len() }
+}
+
 /// 当前按下的修饰键（用于设置窗口录入）。
 pub fn current_mods() -> u32 {
     unsafe {
