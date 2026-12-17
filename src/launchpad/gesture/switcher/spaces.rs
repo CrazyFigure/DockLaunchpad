@@ -15,7 +15,7 @@ pub(super) struct Scan {
 }
 
 /// 启动时已经最小化的窗口没有历史记录，尝试读取系统的最大化还原标志和全屏还原范围。
-unsafe fn expanded(hwnd: HWND, mon: MonitorInfo) -> bool {
+pub(super) unsafe fn expanded(hwnd: HWND, mon: MonitorInfo) -> bool {
     if !IsIconic(hwnd).as_bool() {
         return monitor::expanded_window(hwnd, mon);
     }

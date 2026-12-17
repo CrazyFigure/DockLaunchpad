@@ -108,6 +108,12 @@ pub(crate) fn cancel(source: Source) {
 
 type Orders = HashMap<(isize, bool), SwipeSeries>;
 
+/// 输入坐标可以合并或突跳，画面每秒最多移动三屏，掉帧后单帧最多追赶 8%。
+fn advance(current: f32, goal: f32, seconds: f32) -> f32 {
+    let limit = (seconds * 3.0).min(0.08);
+    goal.clamp(current - limit, current + limit)
+}
+
 struct Preview {
     route: Route,
     fg: HWND,
@@ -116,6 +122,9 @@ struct Preview {
     series: SwipeSeries,
     slide: Option<Slide>,
     progress: f32,
+    goal: f32,
+    speed: f32,
+    last_frame: Option<Instant>,
 }
 
 impl Preview {
@@ -163,6 +172,9 @@ impl Preview {
             series,
             slide,
             progress: 0.0,
+            goal: 0.0,
+            speed: 0.0,
+            last_frame: None,
         })
     }
 
@@ -174,10 +186,22 @@ impl Preview {
                     && on_screen(self.target, self.route.screen)))
     }
 
-    unsafe fn update(&mut self, progress: f32) {
+    /// 输入停下后仍按合成帧追到目标位置，慢滑时直接跟手，松手或取消立即接管。
+    fn catching_up(&self) -> bool {
+        self.slide.is_some() && self.progress != self.goal
+    }
+
+    unsafe fn update(&mut self) {
         if let Some(slide) = &self.slide {
+            let now = Instant::now();
+            let dt = self
+                .last_frame
+                .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
+            let progress = advance(self.progress, self.goal, dt);
             if slide.present(self.route.left, progress) && DwmFlush().is_ok() {
+                self.speed = (progress - self.progress) / dt.max(0.001);
                 self.progress = progress;
+                self.last_frame = Some(now);
             } else {
                 self.slide = None;
             }
@@ -196,7 +220,16 @@ impl Preview {
         } = self.route;
         let target = self.target;
         if let Some(slide) = &self.slide {
-            if !slide.settle(left, self.progress, commit, self.fg) {
+            // 停住再松手时，之前的移动速度已失效。
+            let speed = if self
+                .last_frame
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(60))
+            {
+                self.speed
+            } else {
+                0.0
+            };
+            if !slide.settle(left, self.progress, speed, commit, self.fg) {
                 self.slide = None;
             }
         }
@@ -214,8 +247,14 @@ impl Preview {
                 return;
             }
             // 最小化目标先展示合成器保留的画面，确认后再还原，取消时完全不动真实窗口。
+            let mut cover = None;
             if IsIconic(target).as_bool() {
-                if !crate::dock::items::activate_window(target, false) {
+                // 还原会改变实时缩略图尺寸，并叠加系统的放大动画。仅在此期间固定已滑到位的末帧。
+                cover = self
+                    .slide
+                    .as_ref()
+                    .and_then(|s| backdrop::Backdrop::capture(s.area));
+                if !self.valid() || !crate::dock::items::activate_window(target, false) {
                     return;
                 }
                 let deadline = Instant::now() + Duration::from_millis(300);
@@ -229,6 +268,17 @@ impl Preview {
             }
             if GetForegroundWindow() == self.fg {
                 activate_visible(target, self.fg, self.slide.is_some());
+            }
+            if cover.is_some() {
+                // 覆盖系统还原过渡，切走焦点时立即让出画面。先撤下旧尺寸的实时层。
+                self.slide = None;
+                let until = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < until
+                    && crate::dock::items::window_is_active(target, GetForegroundWindow())
+                {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                let _ = DwmFlush();
             }
         }
         self.series.last = Some((target, Instant::now()));
@@ -246,7 +296,10 @@ fn run() {
         let (lock, wake) = &QUEUE;
         let event = {
             let mut pending = lock.lock().unwrap();
-            if pending.motion.is_none() && pending.end.is_none() {
+            if pending.motion.is_none()
+                && pending.end.is_none()
+                && !preview.as_ref().is_some_and(Preview::catching_up)
+            {
                 pending = if tracking.is_some() {
                     wake.wait_timeout(pending, Duration::from_millis(60))
                         .unwrap()
@@ -273,7 +326,7 @@ fn run() {
                         tracking = Some(route);
                     }
                     if let Some(p) = preview.as_mut() {
-                        p.update(progress);
+                        p.goal = progress;
                     }
                 }
                 Some(Input::Release(route)) => {
@@ -298,6 +351,9 @@ fn run() {
                 }
                 _ => {}
             }
+            if let Some(p) = preview.as_mut().filter(|p| p.catching_up()) {
+                p.update();
+            }
         }
     }
 }
@@ -305,6 +361,25 @@ fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 合并成一次的整屏快划也要经过中间帧，慢速回拉则精确跟随输入。
+    #[test]
+    fn fast_drag_crosses_middle_at_each_refresh_rate() {
+        for hz in [30, 60, 120, 144] {
+            let mut p = 0.0;
+            let mut middle = 0;
+            for _ in 0..hz {
+                p = advance(p, 0.96, 1.0 / hz as f32);
+                if (0.25..0.75).contains(&p) {
+                    middle += 1;
+                }
+            }
+            assert!(middle >= hz / 7);
+            assert_eq!(p, 0.96);
+            assert_eq!(advance(p, 0.95, 1.0 / hz as f32), 0.95);
+        }
+        assert_eq!(advance(0.0, 0.96, 0.5), 0.08);
+    }
 
     #[test]
     fn latest_motion_is_bounded_and_release_survives_next_drag() {

@@ -78,7 +78,7 @@ impl Backdrop {
 
     /// 真实桌面已在首帧下方就绪，推走旧画面即可。末帧由宿主销毁直接露出桌面。
     pub(super) unsafe fn reveal_desktop(self, next: bool) {
-        animate(0.0, 1.0, |p| {
+        animate(0.0, 1.0, 0.0, |p| {
             let (_, dx) = super::offsets(self.pixels.w, next, p);
             dx.abs() == self.pixels.w || self.present(dx).is_ok()
         });
