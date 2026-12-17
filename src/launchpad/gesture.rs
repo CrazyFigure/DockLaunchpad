@@ -297,10 +297,15 @@ impl State {
             if matches!(cur, Some(Gesture::Left | Gesture::Right)) && dx.abs() > self.peak_dx.abs() {
                 self.peak_dx = dx;
             }
-            // 起步扣除死区，约 240dp 滑满一页；偏离横轴时交还其他手势。
-            let horizontal = (self.peak_dx != 0.0
-                && ((pt.y - self.start.y).abs() as f32) < self.peak_dx.abs() * self.dpi_scale * 0.75)
-                .then_some((self.peak_dx < 0.0, (dx * self.peak_dx.signum() - 28.0) / 212.0));
+            // 越过右键死区且方向明确就预览，不提前改变松手识别和回拉取消的判据。
+            let dy = (pt.y - self.start.y).abs() as f32 / self.dpi_scale;
+            let horizontal = if self.peak_dx != 0.0 && dy < self.peak_dx.abs() * 0.75 {
+                Some((self.peak_dx < 0.0, (dx * self.peak_dx.signum() - 16.0) / 224.0))
+            } else if self.peak_dx == 0.0 && cur.is_none() && dx.abs() > 16.0 && dy < dx.abs() * 0.4 {
+                Some((dx < 0.0, (dx.abs() - 16.0) / 224.0))
+            } else {
+                None
+            };
             Some(TrailSnapshot {
                 horizontal,
                 active: true,
@@ -1369,7 +1374,7 @@ mod tests {
             };
             let (left, p) = motion(&mut st, 140);
             assert_eq!(left, sign < 0);
-            assert!((0.5..0.55).contains(&p));
+            assert!((0.55..0.56).contains(&p));
             let (_, q) = motion(&mut st, 70);
             assert!(q < p && q > 0.);
             assert_eq!(st.on_rbutton_up(pt(500 + sign * 70, 500), 70, 1100),
@@ -1385,6 +1390,7 @@ mod tests {
         // 移动到 (-35, 0)：self.last 更新为 (465, 500)，总长度 35dp 未达 70% 阈值门限（39.2dp）
         let snap_short = st.on_mouse_move(pt(465, 500), 70).unwrap();
         assert_eq!(snap_short.gesture, None);
+        assert!(matches!(snap_short.horizontal, Some((true, p)) if p > 0.0));
 
         // 再向左移动 6px 至 (-41, 0)：距 self.last 仅 6px (<7px)，self.pts 暂未追加但预览纳入虚拟末尾点
         let snap_boundary = st.on_mouse_move(pt(459, 500), 70).unwrap();

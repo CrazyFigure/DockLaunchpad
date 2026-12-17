@@ -513,13 +513,13 @@ fn offsets(width: i32, next: bool, progress: f32) -> (i32, i32) {
     (travel + outgoing, outgoing)
 }
 
-/// 完整横移约 420ms，回弹更短。按剩余路程缩短时间，保留末段减速空间。
+/// 完整横移约 280ms，回弹更短。按剩余路程缩短时间，保留末段减速空间。
 fn duration(from: f32, to: f32) -> f32 {
     let distance = (to - from).abs();
     if to == 0.0 {
         0.06 + 0.18 * distance
     } else {
-        0.10 + 0.32 * distance
+        0.05 + 0.23 * distance
     }
 }
 
@@ -533,7 +533,7 @@ fn position(from: f32, to: f32, speed: f32, t: f32) -> f32 {
     from + (to - from) * eased
 }
 
-// 跟手和快划共用起步速度上限，首帧还没有实测刷新间隔，按 60Hz 估算。
+// 快划未收到拖动帧时使用默认起步速度，首帧还没有实测刷新间隔，按 60Hz 估算。
 const DRAG_SPEED: f32 = 3.0;
 const FIRST_STEP: f32 = 1.0 / 60.0;
 
@@ -543,7 +543,7 @@ unsafe fn animate(from: f32, to: f32, speed: f32, mut frame: impl FnMut(f32) -> 
     if from == to {
         return true;
     }
-    // 快划可能只收到松手事件。沿用跟手首帧的速度和步长，避免显示静止帧后再等一次合成。
+    // 快划可能只收到松手事件。使用默认起步速度和步长，避免显示静止帧后再等一次合成。
     let (speed, mut elapsed) = if from == 0.0 {
         if !frame(position(
             from,
@@ -557,15 +557,22 @@ unsafe fn animate(from: f32, to: f32, speed: f32, mut frame: impl FnMut(f32) -> 
     } else {
         (speed, 0.0)
     };
+    // 从当前时间点加速余下曲线，避免直接跳到终点。新手势即使随即取消也不再降速。
+    let total = duration(from, to);
+    let mut rate = 1.0_f32;
     let mut last = Instant::now();
     loop {
         if DwmFlush().is_err() {
             return false;
         }
         let now = Instant::now();
-        elapsed += (now - last).as_secs_f32().min(0.04);
+        if rate == 1.0 && tracking::next_swipe() {
+            // 留约四个 60Hz 刷新周期完成交接前的位移。
+            rate = ((total - elapsed) / 0.064).max(1.0);
+        }
+        elapsed += (now - last).as_secs_f32().min(0.04) * rate;
         last = now;
-        let t = (elapsed / duration(from, to)).min(1.0);
+        let t = (elapsed / total).min(1.0);
         if !frame(position(from, to, speed, t)) {
             return false;
         }
@@ -587,7 +594,7 @@ impl Drop for Host {
 mod tests {
     use super::*;
 
-    /// 快划只收到确认时，首个提交就应可见移动，且不能超过跟手阶段单帧上限。
+    /// 快划只收到确认时，首个提交就应可见移动，且不能跳过起步阶段。
     #[test]
     fn quick_release_moves_on_first_frame() {
         let mut first = None;
@@ -619,7 +626,7 @@ mod tests {
                 }
             }
         }
-        assert!(duration(0.0, 1.0) >= 0.4);
+        assert!(duration(0.0, 1.0) <= 0.3);
     }
 
     /// 方向反转和非整数像素进度下，两页不能错开或依次离场。

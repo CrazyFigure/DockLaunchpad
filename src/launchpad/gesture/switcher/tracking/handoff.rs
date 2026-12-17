@@ -107,13 +107,27 @@ mod tests {
             };
             let target = make(6);
             let old = make(4);
+            let sample = || {
+                let dc = GetDC(None);
+                let value = GetPixel(dc, r.left + 200, r.top + 150).0;
+                ReleaseDC(None, dc);
+                value
+            };
             let _ = ShowWindow(target.0, SW_SHOW);
+            // 单独运行时先确保白窗已在前台完成绘制，避免最小化缓存到其他应用的画面。
+            activate_visible(target.0, initial, true);
             let _ = UpdateWindow(target.0);
-            DwmFlush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sample() != 0xffffff && Instant::now() < deadline {
+                DwmFlush().unwrap();
+            }
+            assert_eq!(GetForegroundWindow(), target.0);
+            assert_eq!(sample(), 0xffffff);
             let _ = ShowWindow(target.0, SW_MINIMIZE);
             let _ = ShowWindow(old.0, SW_SHOW);
             let _ = UpdateWindow(old.0);
-            let _ = SetForegroundWindow(old.0);
+            activate_visible(old.0, GetForegroundWindow(), true);
+            assert_eq!(GetForegroundWindow(), old.0);
             let slide = Slide::new(old.0, target.0).unwrap();
             assert!(slide.present(true, 1.0));
             for _ in 0..4 {
@@ -133,12 +147,6 @@ mod tests {
             recv.recv_timeout(Duration::from_secs(2)).unwrap();
             std::thread::sleep(Duration::from_millis(410));
             let delayed = !worker.is_finished();
-            let sample = || {
-                let dc = GetDC(None);
-                let value = GetPixel(dc, r.left + 200, r.top + 150).0;
-                ReleaseDC(None, dc);
-                value
-            };
             let mut colors = vec![sample()];
             while !worker.is_finished() {
                 let mut msg = MSG::default();

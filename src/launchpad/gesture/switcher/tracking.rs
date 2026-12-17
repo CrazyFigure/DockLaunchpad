@@ -2,6 +2,7 @@
 use super::*;
 mod handoff;
 use crate::config::GesturesCfg;
+use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,11 +40,11 @@ enum Input {
     Refresh(bool),
 }
 
-/// 高频移动只保留最新坐标，最多额外保留一次松手，避免 DWM 繁忙时积压旧帧。
+/// 只合并未结束手势的移动帧。每次确认都对应一次循环切换，不能被后一次松手覆盖。
 #[derive(Default)]
 struct Pending {
     motion: Option<Input>,
-    end: Option<Input>,
+    ends: VecDeque<Input>,
     // 高频窗口通知合并为最后一次模式，实际手势始终优先。
     refresh: Option<bool>,
     invalidate: bool,
@@ -56,40 +57,49 @@ impl Pending {
             Input::Drag(..) => self.motion = Some(event),
             Input::Release(_) => {
                 self.motion = None;
-                self.end = Some(event);
+                self.ends.push_back(event);
             }
             Input::Cancel(source) => {
                 if matches!(self.motion, Some(Input::Drag(route, _)) if route.source == source) {
                     self.motion = None;
                 }
-                if self.end.is_none() {
-                    self.end = Some(event);
+                // 已确认的动作不受后续取消影响。连续未匹配的轨迹只需通知一次。
+                if self.ends.iter().any(|end| match end {
+                    Input::Release(_) => true,
+                    Input::Cancel(last) => *last == source,
+                    _ => false,
+                }) {
+                    return;
                 }
+                self.ends.push_back(event);
             }
         }
     }
 
     /// 连滑可能已经抬手，队列仅保留确认包时也应尽早交接。
     fn next_swipe(&self) -> bool {
-        self.motion.is_some() || matches!(self.end, Some(Input::Release(_)))
+        self.motion.is_some() || self.ends.iter().any(|e| matches!(e, Input::Release(_)))
     }
 
     /// 预热不能插入跟手过程或排到已到达的下一划之前。
     fn pop(&mut self, tracking: bool) -> Option<Input> {
-        self.end.take().or_else(|| self.motion.take()).or_else(|| {
-            if tracking {
-                None
-            } else {
-                self.refresh.take().map(Input::Refresh)
-            }
-        })
+        self.ends
+            .pop_front()
+            .or_else(|| self.motion.take())
+            .or_else(|| {
+                if tracking {
+                    None
+                } else {
+                    self.refresh.take().map(Input::Refresh)
+                }
+            })
     }
 }
 
 static QUEUE: (Mutex<Pending>, Condvar) = (
     Mutex::new(Pending {
         motion: None,
-        end: None,
+        ends: VecDeque::new(),
         refresh: None,
         invalidate: false,
     }),
@@ -167,10 +177,9 @@ fn preview_expired(idle: Duration, mouse_tracking: bool) -> bool {
     idle >= Duration::from_secs(if mouse_tracking { 30 } else { 4 })
 }
 
-/// 输入坐标可以合并或突跳，画面每秒最多移动三屏，掉帧后单帧最多追赶 8%。
-fn advance(current: f32, goal: f32, seconds: f32) -> f32 {
-    let limit = (seconds * DRAG_SPEED).min(0.08);
-    goal.clamp(current - limit, current + limit)
+/// 每个合成帧检查一次，连划到达时让当前动画提前收尾。
+pub(super) fn next_swipe() -> bool {
+    QUEUE.0.lock().unwrap().next_swipe()
 }
 
 struct Preview {
@@ -181,7 +190,6 @@ struct Preview {
     series: SwipeSeries,
     slide: Option<Slide>,
     progress: f32,
-    goal: f32,
     speed: f32,
     last_frame: Option<Instant>,
     // 所有画面释放后才恢复后台采样。
@@ -261,7 +269,6 @@ impl Preview {
             series,
             slide,
             progress: 0.0,
-            goal: 0.0,
             speed: 0.0,
             last_frame: None,
         })
@@ -275,18 +282,16 @@ impl Preview {
                     && on_screen(self.target, self.route.screen)))
     }
 
-    /// 输入停下后仍按合成帧追到目标位置，慢滑时直接跟手，松手或取消立即接管。
-    fn catching_up(&self) -> bool {
-        self.slide.is_some() && self.progress != self.goal
-    }
-
-    unsafe fn update(&mut self) {
+    /// 已经合并过的坐标就是当前手的位置，直接合成这一帧。停手时不再自行追赶。
+    unsafe fn update(&mut self, progress: f32) {
+        if progress == self.progress {
+            return;
+        }
         if let Some(slide) = &self.slide {
             let now = Instant::now();
             let dt = self
                 .last_frame
                 .map_or(FIRST_STEP, |last| (now - last).as_secs_f32());
-            let progress = advance(self.progress, self.goal, dt);
             if slide.present(self.route.left, progress) && DwmFlush().is_ok() {
                 self.speed = (progress - self.progress) / dt.max(0.001);
                 self.progress = progress;
@@ -362,9 +367,7 @@ impl Preview {
                 }
             }
             // 原窗口仍在前台或应用未完成重绘时，不因单次焦点波动撤走画面。
-            if !handoff::wait(target, self.fg, screen, restoring, || {
-                QUEUE.0.lock().unwrap().next_swipe()
-            }) {
+            if !handoff::wait(target, self.fg, screen, restoring, next_swipe) {
                 return;
             }
             if has_bar && crate::dock::items::window_is_active(target, GetForegroundWindow()) {
@@ -396,9 +399,8 @@ fn run() {
         let (event, invalidate) = {
             let mut pending = lock.lock().unwrap();
             if pending.motion.is_none()
-                && pending.end.is_none()
+                && pending.ends.is_empty()
                 && (tracking.is_some() || pending.refresh.is_none())
-                && !preview.as_ref().is_some_and(Preview::catching_up)
             {
                 pending = if tracking.is_some() {
                     wake.wait_timeout(pending, Duration::from_millis(60))
@@ -435,7 +437,7 @@ fn run() {
                         tracking = Some(route);
                     }
                     if let Some(p) = preview.as_mut() {
-                        p.goal = progress;
+                        p.update(progress);
                     }
                 }
                 Some(Input::Release(route)) => {
@@ -477,9 +479,6 @@ fn run() {
                 }
                 _ => {}
             }
-            if let Some(p) = preview.as_mut().filter(|p| p.catching_up()) {
-                p.update();
-            }
         }
     }
 }
@@ -510,34 +509,102 @@ mod tests {
         }
     }
 
-    /// 满屏停住后还能继续回拉，只有松手确认才交出前台。
     #[test]
-    fn held_drag_can_reach_endpoint_and_reverse() {
+    fn held_mouse_keeps_preview_until_timeout() {
         assert!(!preview_expired(Duration::from_secs(8), true));
         assert!(preview_expired(Duration::from_secs(8), false));
         assert!(preview_expired(Duration::from_secs(30), true));
-        let end = advance(0.98, 1.0, 0.016);
-        assert_eq!(end, 1.0);
-        assert_eq!(advance(end, 0.97, 0.016), 0.97);
     }
 
-    /// 合并成一次的整屏快划也要经过中间帧，慢速回拉则精确跟随输入。
+    /// 模拟合成线程忙于交接时，同向连划、反向和取消交错到达。
     #[test]
-    fn fast_drag_crosses_middle_at_each_refresh_rate() {
-        for hz in [30, 60, 120, 144] {
-            let mut p = 0.0;
-            let mut middle = 0;
-            for _ in 0..hz {
-                p = advance(p, 0.96, 1.0 / hz as f32);
-                if (0.25..0.75).contains(&p) {
-                    middle += 1;
+    fn burst_preserves_every_confirmation_and_latest_drag() {
+        for source in [Source::Mouse, Source::Pad] {
+            let mut pending = Pending::default();
+            let route = Route::new(source, 7, true, &GesturesCfg::default());
+            let directions = [true, true, false, true, false, false];
+            for left in directions {
+                let r = Route { left, ..route };
+                pending.push(Input::Drag(r, 0.7));
+                pending.push(Input::Release(r));
+                pending.push(Input::Cancel(source));
+            }
+            pending.push(Input::Drag(route, 0.9));
+            pending.push(Input::Drag(route, 0.3));
+            for left in directions {
+                assert!(pending.next_swipe());
+                assert!(matches!(pending.pop(false), Some(Input::Release(r)) if r.left == left));
+            }
+            assert!(matches!(pending.pop(false), Some(Input::Drag(_, 0.3))));
+            assert!(!pending.next_swipe());
+            assert!(pending.pop(false).is_none());
+        }
+    }
+
+    /// 在独立测试窗口上走实际合成和焦点交接，第二划在第一划已开始后到达。
+    #[test]
+    #[ignore]
+    fn native_swipe_interrupts_settle() {
+        let _lock = win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        unsafe {
+            let mon = win32::primary_monitor().unwrap();
+            let screen = mon.hmonitor.0 as isize;
+            let initial = GetForegroundWindow();
+            let make = |style| {
+                let h = CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    w!("STATIC"),
+                    w!("横滑交接测试"),
+                    WS_POPUP | WINDOW_STYLE(style),
+                    mon.work.left,
+                    mon.work.top,
+                    mon.work.right - mon.work.left,
+                    mon.work.bottom - mon.work.top,
+                    None,
+                    None,
+                    win32::hinstance(),
+                    None,
+                )
+                .unwrap();
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                Host(h)
+            };
+            let windows = [make(4), make(6)];
+            // 单独运行时测试进程可能还没有前台权限，沿用实际切窗的激活路径。
+            activate_visible(windows[0].0, initial, true);
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..12 {
+                let old = windows[i % 2].0;
+                let target = windows[1 - i % 2].0;
+                assert_eq!(GetForegroundWindow(), old);
+                let slide = Slide::new(old, target).unwrap();
+                let left = i % 2 == 0;
+                let queued = i % 4 >= 2;
+                let mut arrival = None;
+                let route = Route::new(Source::Pad, screen, i % 3 == 0, &GesturesCfg::default());
+                let start = Instant::now();
+                assert!(animate(0.0, 1.0, 0.0, |p| {
+                    if queued && arrival.is_none() && p >= 0.15 {
+                        arrival = Some(Instant::now());
+                        QUEUE.0.lock().unwrap().push(Input::Drag(route, 0.4));
+                    }
+                    slide.present(left, p)
+                }));
+                assert!(handoff::wait(target, old, screen, false, next_swipe));
+                times[queued as usize].push(arrival.unwrap_or(start).elapsed().as_millis());
+                if queued {
+                    assert!(
+                        matches!(QUEUE.0.lock().unwrap().pop(false), Some(Input::Drag(r, 0.4)) if r == route)
+                    );
                 }
             }
-            assert!(middle >= hz / 7);
-            assert_eq!(p, 0.96);
-            assert_eq!(advance(p, 0.95, 1.0 / hz as f32), 0.95);
+            let _ = SetForegroundWindow(initial);
+            for group in &mut times {
+                group.sort_unstable();
+            }
+            eprintln!("普通起滑至交接、连划到达至交接(ms) {times:?}");
+            assert!(times[1][3] < times[0][3]);
         }
-        assert_eq!(advance(0.0, 0.96, 0.5), 0.08);
     }
 
     /// 连划已到达时先切窗；跟手期间的多次设置变动只采用最终模式。
