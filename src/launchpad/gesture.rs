@@ -299,7 +299,10 @@ impl State {
             }
             // 越过右键死区且方向明确就预览，不提前改变松手识别和回拉取消的判据。
             let dy = (pt.y - self.start.y).abs() as f32 / self.dpi_scale;
-            let horizontal = if self.peak_dx != 0.0 && dy < self.peak_dx.abs() * 0.75 {
+            // 初次预览和回拉都要检查实际轨迹，避免未过分数线的竖折弹出横滑界面。
+            let horizontal = if !near_line(&self.pts, pt, self.dpi_scale) {
+                None
+            } else if self.peak_dx != 0.0 && dy < self.peak_dx.abs() * 0.75 {
                 Some((self.peak_dx < 0.0, (dx * self.peak_dx.signum() - 16.0) / 224.0))
             } else if self.peak_dx == 0.0 && cur.is_none() && dx.abs() > 16.0 && dy < dx.abs() * 0.4 {
                 Some((dx < 0.0, (dx.abs() - 16.0) / 224.0))
@@ -686,8 +689,6 @@ fn templates() -> &'static [GestureTemplate] {
         vec![
             build_template(Gesture::Left, false, &[(100.0, 0.0), (0.0, 0.0)]),
             build_template(Gesture::Right, false, &[(0.0, 0.0), (100.0, 0.0)]),
-            build_template(Gesture::DownLeft, true, &[(0.0, 0.0), (0.0, 100.0), (-100.0, 100.0)]),
-            build_template(Gesture::DownRight, true, &[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0)]),
             build_template(Gesture::Up, false, &[(0.0, 100.0), (0.0, 0.0)]),
             build_template(Gesture::UpDown, true, &[(0.0, 100.0), (25.0, 0.0), (50.0, 100.0)]),
             build_template(Gesture::UpDown, true, &[(0.0, 80.0), (50.0, 0.0), (100.0, 80.0)]),
@@ -754,6 +755,57 @@ fn scale_completeness(total_len: f32, y_span: f32, is_chevron: bool, dpi_scale: 
     }
 }
 
+/// 检查采样点到首尾连线的垂直距离。允许轻微弯曲，但长划也不能吞掉明显的折角。
+fn near_line(pts: &[POINT], end: POINT, scale: f32) -> bool {
+    let Some(start) = pts.first() else { return false };
+    let dx = (end.x - start.x) as f32;
+    let dy = (end.y - start.y) as f32;
+    let len = dx.hypot(dy);
+    // 短划容忍 8dp 抖动，长划偏离上限保持在竖折最短边以下。
+    let tolerance = (len * 0.15).clamp(8.0 * scale, 18.0 * scale);
+    pts.iter().all(|p| {
+        let cross = (p.x - start.x) as f32 * dy - (p.y - start.y) as f32 * dx;
+        cross.abs() <= tolerance * len
+    })
+}
+
+/// 在原始采样中找向下位移减去横向进度最大的点，避免等弧长采样跳过短边拐点。
+/// 两段分别检查方向、直线度和绕行程度，按相同权重评分，横段再长也不能补偿竖段缺失。
+fn vertical_fold(pts: &[POINT], end: POINT, scale: f32) -> Option<(Gesture, f32)> {
+    let start = pts.first()?;
+    let sign = (end.x - start.x).signum();
+    let (idx, corner) = pts.iter().enumerate()
+        .max_by_key(|(_, p)| (p.y - start.y) - sign * (p.x - start.x))?;
+    let down = (corner.y - start.y) as f32;
+    let across = ((end.x - corner.x) * sign) as f32;
+    let min_leg = 28.0 * scale;
+    if down < min_leg || across < min_leg {
+        return None;
+    }
+
+    // 每段允许约 22° 倾斜，额外行程最多为主方向位移的四分之一。
+    let leg_score = |leg: &[POINT], to: POINT, along: f32, drift: f32| {
+        if drift > along * 0.4 || !near_line(leg, to, scale) {
+            return None;
+        }
+        let mut prev = leg[0];
+        let mut length = 0.0;
+        for p in leg.iter().skip(1).chain(std::iter::once(&to)) {
+            length += ((p.x - prev.x) as f32).hypot((p.y - prev.y) as f32);
+            prev = *p;
+        }
+        if length > along * 1.25 {
+            return None;
+        }
+        let direction = 1.0 - drift.atan2(along) / std::f32::consts::FRAC_PI_2;
+        Some(direction * along.hypot(drift) / length)
+    };
+    let vertical = leg_score(&pts[..=idx], *corner, down, (corner.x - start.x).abs() as f32)?;
+    let horizontal = leg_score(&pts[idx..], end, across, (end.y - corner.y).abs() as f32)?;
+    let gesture = if sign < 0 { Gesture::DownLeft } else { Gesture::DownRight };
+    Some((gesture, (vertical + horizontal) * 0.5))
+}
+
 /// 基于 Protractor 空间余弦 + 受限切线 DTW + DPI 尺度门控计算最佳手势及其百分比置信度（0..=100）。
 #[allow(dead_code)]
 pub fn score_pts(pts: &[POINT], dpi_scale: f32) -> Option<(Gesture, f32)> {
@@ -776,29 +828,40 @@ fn score_pts_with_tip(
         };
         (p.x as f32, p.y as f32)
     })?;
-    let norm = normalize_rms(&resampled);
-    let tangs = compute_tangents(&resampled);
-
     let sf_line = scale_completeness(total_len, y_span, false, dpi_scale);
     let sf_chev = scale_completeness(total_len, y_span, true, dpi_scale);
     if sf_line <= 0.0 && sf_chev <= 0.0 {
         return None;
     }
 
-    // 竖折须有两段独立位移。按弧长检查拐点，防止斜直线、短尾抖动和下上手势误切桌面。
-    let (x0, y0) = resampled[0];
-    let (x1, y1) = resampled[N_PTS - 1];
-    let min_leg = 28.0 * dpi_scale.max(1.0);
-    let fold = resampled.iter().any(|&(x, y)| {
-        let down = y - y0;
-        let across = (x1 - x).abs();
-        down >= min_leg && across >= min_leg
-            && (x - x0).abs() <= down * 0.4 && (y1 - y).abs() <= across * 0.4
-            && total_len <= (down + across) * 1.25
-    });
+    let end = extra.or_else(|| pts.last().copied())?;
+    let scale = dpi_scale.max(1.0);
+    // 已确认的竖折单独应用尺度和用户阈值，低分时取消，不回退到其他动作。
+    if let Some((gesture, quality)) = vertical_fold(pts, end, scale) {
+        return Some((gesture, quality * sf_chev * 100.0));
+    }
+
+    // 直划须接近首尾连线，∧ 和 ∨ 则须在两个端点之外有真实的纵向折返。
+    let straight = near_line(pts, end, scale);
+    let y0 = resampled[0].1;
+    let y1 = resampled[N_STEPS].1;
+    // 折返至少达到折线的最小振幅，用原始点保留尖角。
+    let turn = 22.0 * scale;
+    let up_down = pts.iter().any(|p| y0.min(y1) - p.y as f32 >= turn);
+    let down_up = pts.iter().any(|p| p.y as f32 - y0.max(y1) >= turn);
+    if !straight && !up_down && !down_up {
+        return None;
+    }
+    let norm = normalize_rms(&resampled);
+    let tangs = compute_tangents(&resampled);
     let mut best_by_gesture = [0.0f32; 7];
     for tmpl in templates() {
-        if matches!(tmpl.gesture, Gesture::DownLeft | Gesture::DownRight) && !fold {
+        let eligible = match tmpl.gesture {
+            Gesture::UpDown => up_down,
+            Gesture::DownUp => down_up,
+            _ => straight,
+        };
+        if !eligible {
             continue;
         }
         let sf = if tmpl.is_chevron { sf_chev } else { sf_line };
@@ -1095,6 +1158,45 @@ mod tests {
             }
             assert_eq!(recognize_pts_with(&[pt(0, 0), pt(0, 120), pt(sign * 12, 120)], 50, 1.0), None);
             assert_eq!(recognize_pts_with(&[pt(0, 0), pt(sign * 100, 100)], 70, 1.0), None);
+        }
+    }
+
+    #[test]
+    fn long_fold_keeps_its_direction_and_never_previews_a_swipe() {
+        for (sign, expected) in [(-1, Gesture::DownLeft), (1, Gesture::DownRight)] {
+            for (down, across) in [(60, 240), (60, 120), (28, 300), (180, 50)] {
+                let mut st = State::default();
+                st.on_rbutton_down(pt(0, 0), 0, 1000, || 1.0);
+                st.on_mouse_move(pt(0, down), 70);
+                let end = pt(sign * across, down);
+                let snap = st.on_mouse_move(end, 70).unwrap();
+                assert_eq!(snap.gesture, Some(expected), "{down}/{across}");
+                assert_eq!(snap.horizontal, None);
+                assert_eq!(st.on_rbutton_up(end, 70, 1100),
+                    ReleaseOutcome::Recognized { gesture: expected, hide_hud: true });
+            }
+        }
+    }
+
+    #[test]
+    fn shape_checks_survive_low_threshold_and_dpi_scaling() {
+        for scale in [1, 2] {
+            let p = |x, y| pt(x * scale, y * scale);
+            let dpi = scale as f32;
+            // 起笔不足、先上后横、先横后下都不能靠一段长横线触发横滑。
+            for path in [
+                [p(0, 0), p(0, 24), p(300, 24)],
+                [p(0, 0), p(0, -60), p(300, -60)],
+                [p(0, 0), p(300, 0), p(300, 60)],
+            ] {
+                assert_eq!(recognize_pts_with(&path, 50, dpi), None);
+            }
+            // 保留手绘圆角和轻微抖动，严格阈值拒绝时也不能换成横滑。
+            let fold = [p(0, 0), p(2, 48), p(8, 60), p(28, 65), p(300, 70)];
+            assert_eq!(recognize_pts_with(&fold, 70, dpi), Some(Gesture::DownRight));
+            assert_eq!(recognize_pts_with(&fold, 100, dpi), None);
+            let swipe = [p(0, 0), p(70, 5), p(190, -4), p(300, 2)];
+            assert_eq!(recognize_pts_with(&swipe, 70, dpi), Some(Gesture::Right));
         }
     }
 
