@@ -182,6 +182,20 @@ pub(super) fn next_swipe() -> bool {
     QUEUE.0.lock().unwrap().next_swipe()
 }
 
+/// 合并输入可能让第一包已跨过半屏。先从边缘露出最多 5%，之后只平滑大跳变。
+/// 正常小步和回拉直接跟手，大跨步按刷新间隔追赶，掉帧时也不跨过整个中段。
+pub(super) fn drag_frame(current: f32, goal: f32, dt: f32) -> f32 {
+    if goal <= current {
+        return goal;
+    }
+    let step = if current == 0.0 {
+        0.05
+    } else {
+        (dt * 6.5).clamp(0.01, 0.12)
+    };
+    goal.min(current + step)
+}
+
 struct Preview {
     route: Route,
     fg: HWND,
@@ -190,6 +204,7 @@ struct Preview {
     series: SwipeSeries,
     slide: Option<Slide>,
     progress: f32,
+    goal: f32,
     speed: f32,
     last_frame: Option<Instant>,
     // 所有画面释放后才恢复后台采样。
@@ -269,6 +284,7 @@ impl Preview {
             series,
             slide,
             progress: 0.0,
+            goal: 0.0,
             speed: 0.0,
             last_frame: None,
         })
@@ -282,16 +298,18 @@ impl Preview {
                     && on_screen(self.target, self.route.screen)))
     }
 
-    /// 已经合并过的坐标就是当前手的位置，直接合成这一帧。停手时不再自行追赶。
-    unsafe fn update(&mut self, progress: f32) {
-        if progress == self.progress {
-            return;
-        }
+    /// 只追最新坐标。尚未到位时继续提交合成帧，松手、取消和新坐标优先。
+    fn catching_up(&self) -> bool {
+        self.slide.is_some() && self.progress != self.goal
+    }
+
+    unsafe fn update(&mut self) {
         if let Some(slide) = &self.slide {
             let now = Instant::now();
             let dt = self
                 .last_frame
                 .map_or(FIRST_STEP, |last| (now - last).as_secs_f32());
+            let progress = drag_frame(self.progress, self.goal, dt);
             if slide.present(self.route.left, progress) && DwmFlush().is_ok() {
                 self.speed = (progress - self.progress) / dt.max(0.001);
                 self.progress = progress;
@@ -401,6 +419,7 @@ fn run() {
             if pending.motion.is_none()
                 && pending.ends.is_empty()
                 && (tracking.is_some() || pending.refresh.is_none())
+                && !preview.as_ref().is_some_and(Preview::catching_up)
             {
                 pending = if tracking.is_some() {
                     wake.wait_timeout(pending, Duration::from_millis(60))
@@ -437,7 +456,7 @@ fn run() {
                         tracking = Some(route);
                     }
                     if let Some(p) = preview.as_mut() {
-                        p.update(progress);
+                        p.goal = progress;
                     }
                 }
                 Some(Input::Release(route)) => {
@@ -479,6 +498,9 @@ fn run() {
                 }
                 _ => {}
             }
+            if let Some(p) = preview.as_mut().filter(|p| p.catching_up()) {
+                p.update();
+            }
         }
     }
 }
@@ -514,6 +536,28 @@ mod tests {
         assert!(!preview_expired(Duration::from_secs(8), true));
         assert!(preview_expired(Duration::from_secs(8), false));
         assert!(preview_expired(Duration::from_secs(30), true));
+    }
+
+    /// 普通输入、整屏突跳和中途折返共用同一条路径，追赶不依赖后续输入包。
+    #[test]
+    fn merged_drag_starts_at_edge_and_catches_up() {
+        for hz in [30, 60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            assert_eq!(drag_frame(0.0, 0.02, dt), 0.02);
+            let mut p = drag_frame(0.0, 1.0, dt);
+            assert_eq!(p, 0.05);
+            assert_eq!(drag_frame(p, 0.06, dt), 0.06);
+            assert_eq!(drag_frame(p, 0.01, dt), 0.01);
+            let mut frames = 0;
+            while p < 1.0 {
+                let next = drag_frame(p, 1.0, dt);
+                assert!(next > p && next - p <= 0.121);
+                p = next;
+                frames += 1;
+            }
+            assert!(frames >= 8 && frames <= (hz / 6).max(8));
+        }
+        assert!(drag_frame(0.01, 0.9, 0.5) <= 0.13);
     }
 
     /// 模拟合成线程忙于交接时，同向连划、反向和取消交错到达。

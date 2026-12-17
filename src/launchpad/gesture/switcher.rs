@@ -872,6 +872,15 @@ mod tests {
                     assert!(slide.outgoing.is_some());
                     // 停在不同进度逐帧取样，确认未松手时分界线随行程移动。
                     if mode == 0 {
+                        // 模拟首包已到 80%，新窗口仍只能在滑入侧边缘出现。
+                        let first = tracking::drag_frame(0.0, 0.8, FIRST_STEP);
+                        assert!(slide.present(left, first));
+                        assert_eq!(sample(), before);
+                        let dc = GetDC(None);
+                        let edge = if left { area.right - width / 40 } else { area.left + width / 40 };
+                        let color = GetPixel(dc, edge, area.top + height / 2).0;
+                        ReleaseDC(None, dc);
+                        assert_eq!(color, 0xffffff);
                         for (progress, color) in
                             [(0.25, before[0]), (0.75, 0xffffff), (0.25, before[0])]
                         {

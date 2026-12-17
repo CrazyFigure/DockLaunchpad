@@ -345,6 +345,27 @@ fn fill_buf(buf: &mut [u16], s: &str) {
     buf[wide_s.len()] = 0;
 }
 
+/// Win+Tab 和 V 手势都会先激活过渡窗，再显示全屏任务视图。
+/// 只对全屏的 Explorer XAML 宿主让出合成时间，普通弹窗和应用照常响应。
+fn defer_shell_refresh(class: &str, covers_screen: impl FnOnce() -> bool) -> bool {
+    match class {
+        "ForegroundStaging" => true,
+        "XamlExplorerHostIslandWindow" => covers_screen(),
+        _ => false,
+    }
+}
+
+fn task_view_transition() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    defer_shell_refresh(&class_name(fg), || {
+        crate::win32::monitor_of_window(fg).is_some_and(|mon| {
+            let r = monitor::visible_window_rect(fg);
+            r.left <= mon.rect.left && r.top <= mon.rect.top
+                && r.right >= mon.rect.right && r.bottom >= mon.rect.bottom
+        })
+    })
+}
+
 fn is_desktop_class(class: &str) -> bool {
     matches!(
         class,
@@ -3797,7 +3818,7 @@ impl App {
             }
         }
         // 1Hz 轻量状态校对：兜底 Win+D 等系统级切换偶发漏掉 WinEvent 的场景
-        if self.refresh_monitors() {
+        if !task_view_transition() && self.refresh_monitors() {
             self.update_monitor_snapshot();
             self.refresh_entries();
             self.sync_shelf_items();
@@ -4519,6 +4540,17 @@ impl App {
     // ---------- 消息入口 ----------
 
     pub fn on_monitor_event(&mut self) {
+        // 系统在构建任务视图缩略图时会连续切换前台。合并到已有尾随复查，
+        // 避免为过渡窗枚举应用、重排 Dock、强制截图托盘和预热横滑目标。
+        // 选中真实应用或按 Esc 返回时，不等定时器，直接走下方正常路径。
+        if task_view_transition() {
+            self.dismiss_overlays_on_foreground_change();
+            unsafe {
+                // 本机过渡窗持续约 200ms，避免复查恰好撞上系统首帧。
+                let _ = SetTimer(self.hwnd, TIMER_MONITOR_SETTLE, 350, None);
+            }
+            return;
+        }
         let prev_fg = self.snap.foreground;
         self.refresh_monitors();
         self.update_monitor_snapshot();
@@ -7754,6 +7786,60 @@ pub(crate) mod tests {
         snap.fullscreen = false;
         cfg.adaptive_maximized_color = false;
         assert_eq!(App::bar_fusion_target(&snap, 1001, &cfg), None);
+    }
+
+    /// 在 Windows 11 交互桌面验证 V 形识别、真实 Win+Tab 发送和任务视图前台判断。
+    #[test]
+    #[ignore]
+    fn native_v_gesture_defers_task_view_refresh() {
+        use crate::launchpad::gesture::{perform_async, recognize_pts_with, Gesture};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        let points = [(0, 0), (25, 45), (50, 90), (75, 40), (100, -5)]
+            .map(|(x, y)| POINT { x, y });
+        assert!(!task_view_transition());
+        let start = Instant::now();
+        let gesture = recognize_pts_with(&points, 70, 1.0).unwrap();
+        assert_eq!(gesture, Gesture::DownUp);
+        perform_async(gesture, &Default::default(), 0);
+        let mut staging = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            let fg = unsafe { GetForegroundWindow() };
+            let class = class_name(fg);
+            if class == "ForegroundStaging" && task_view_transition() {
+                staging.get_or_insert(start.elapsed());
+            }
+            if class == "XamlExplorerHostIslandWindow" {
+                let deferred = task_view_transition();
+                eprintln!("进入过渡窗 {staging:?}，任务视图获得前台 {:?}", start.elapsed());
+                // 只在任务视图仍持有焦点时退出，避免把按键发给用户切到的应用。
+                std::thread::sleep(Duration::from_millis(400));
+                unsafe {
+                    if GetForegroundWindow() == fg {
+                        keybd_event(VK_ESCAPE.0 as u8, 0, Default::default(), 0);
+                        keybd_event(VK_ESCAPE.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                }
+                assert!(deferred);
+                while task_view_transition() && start.elapsed() < Duration::from_secs(4) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!task_view_transition());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("未检测到 Windows 11 任务视图");
+    }
+
+    #[test]
+    fn only_shell_staging_and_fullscreen_task_view_defer_refresh() {
+        assert!(defer_shell_refresh("ForegroundStaging", || unreachable!()));
+        assert!(defer_shell_refresh("XamlExplorerHostIslandWindow", || true));
+        assert!(!defer_shell_refresh("XamlExplorerHostIslandWindow", || false));
+        for class in ["Chrome_WidgetWin_1", "CabinetWClass", "Progman", ""] {
+            assert!(!defer_shell_refresh(class, || unreachable!()));
+        }
     }
 
     #[test]
