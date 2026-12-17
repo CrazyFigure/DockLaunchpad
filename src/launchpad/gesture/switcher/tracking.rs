@@ -394,6 +394,28 @@ fn run() {
 mod tests {
     use super::*;
 
+    /// 手动从 A 切到 B 后，默认右滑应返回 A，即使 C 的窗口层级更高。
+    #[test]
+    fn swipe_back_returns_to_previous_app_for_mouse_and_pad() {
+        let now = Instant::now();
+        let (a, b, c) = (HWND(1 as _), HWND(2 as _), HWND(3 as _));
+        let apps = [("B".into(), b), ("C".into(), c), ("A".into(), a)];
+        let recent = HashMap::from([(1, now), (3, now - Duration::from_secs(1))]);
+        for source in [Source::Mouse, Source::Pad] {
+            for swap_lr in [false, true] {
+                let cfg = GesturesCfg {
+                    swap_lr,
+                    ..Default::default()
+                };
+                for left in [false, true] {
+                    let route = Route::new(source, 7, left, &cfg);
+                    let target = SwipeSeries::default().select(&apps, b, &recent, route.next, now);
+                    assert_eq!(target, Some(if left == swap_lr { a } else { c }));
+                }
+            }
+        }
+    }
+
     /// 满屏停住后还能继续回拉，只有松手确认才交出前台。
     #[test]
     fn held_drag_can_reach_endpoint_and_reverse() {

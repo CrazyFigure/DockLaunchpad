@@ -107,7 +107,8 @@ fn choose(
     let n = order.len();
     let index = match order.iter().position(|exe| exe == current) {
         Some(_) if n < 2 => return None,
-        Some(i) if next => (i + 1) % n,
+        // 列表从当前项向过去排列，返回上一个沿历史递增，前进则反向循环。
+        Some(i) if !next => (i + 1) % n,
         Some(i) => (i + n - 1) % n,
         // 全部最小化时从刚用过的应用开始，无窗口则不触发。
         None if n == 0 => return None,
@@ -617,14 +618,14 @@ mod tests {
             let apps = ids.iter().copied().map(app).collect::<Vec<_>>();
             choose(order, &apps, current, next).map(|h| h.0 as usize)
         };
-        assert_eq!(pick(&mut order, &[], "1", true), None);
-        assert_eq!(pick(&mut order, &[1], "1", true), None);
-        assert_eq!(pick(&mut order, &[1, 2, 3], "1", true), Some(2));
-        assert_eq!(pick(&mut order, &[2, 1, 3], "2", true), Some(3));
-        assert_eq!(pick(&mut order, &[3, 2, 1], "3", true), Some(1));
-        assert_eq!(pick(&mut order, &[1, 3, 2], "1", false), Some(3));
-        assert_eq!(pick(&mut order, &[3, 1, 4], "3", false), Some(1));
-        assert_eq!(pick(&mut order, &[1, 3, 4], "1", false), Some(4));
+        assert_eq!(pick(&mut order, &[], "1", false), None);
+        assert_eq!(pick(&mut order, &[1], "1", false), None);
+        assert_eq!(pick(&mut order, &[1, 2, 3], "1", false), Some(2));
+        assert_eq!(pick(&mut order, &[2, 1, 3], "2", false), Some(3));
+        assert_eq!(pick(&mut order, &[3, 2, 1], "3", false), Some(1));
+        assert_eq!(pick(&mut order, &[1, 3, 2], "1", true), Some(3));
+        assert_eq!(pick(&mut order, &[3, 1, 4], "3", true), Some(1));
+        assert_eq!(pick(&mut order, &[1, 3, 4], "1", true), Some(4));
     }
 
     /// 使用固定的窗口层级，确保手动切换和停顿后的选择由使用时间决定。
@@ -641,13 +642,13 @@ mod tests {
         ];
         let mut recent = HashMap::from([(2, at(0)), (3, at(100)), (1, at(200))]);
         assert_eq!(
-            series.select(&apps, h(1), &recent, true, at(300)),
+            series.select(&apps, h(1), &recent, false, at(300)),
             Some(h(3))
         );
-        // 连滑时微信置前不应将 Edge 重新排到下一位。
+        // 连滑时微信置前不应将 Edge 重新排到返回方向的首位。
         recent.insert(3, at(550));
         assert_eq!(
-            series.select(&apps, h(3), &recent, true, at(700)),
+            series.select(&apps, h(3), &recent, false, at(700)),
             Some(h(2))
         );
         recent.insert(2, at(950));
@@ -655,23 +656,23 @@ mod tests {
         recent.insert(3, at(1100));
         recent.insert(2, at(1200));
         assert_eq!(
-            series.select(&apps, h(2), &recent, true, at(1300)),
+            series.select(&apps, h(2), &recent, false, at(1300)),
             Some(h(3))
         );
         recent.insert(3, at(1550));
         // 停顿后回到刚刚切出的 WPS。
         assert_eq!(
-            series.select(&apps, h(3), &recent, true, at(3500)),
+            series.select(&apps, h(3), &recent, false, at(3500)),
             Some(h(2))
         );
         recent.insert(2, at(3750));
         recent.insert(1, at(3900));
         assert_eq!(
-            series.select(&apps, h(1), &recent, true, at(4050)),
+            series.select(&apps, h(1), &recent, false, at(4050)),
             Some(h(2))
         );
         assert_eq!(
-            series.select(&apps, HWND::default(), &recent, true, at(6500)),
+            series.select(&apps, HWND::default(), &recent, false, at(6500)),
             Some(h(1))
         );
     }
@@ -683,7 +684,7 @@ mod tests {
         let mut history = [HashMap::new(), HashMap::new()];
         let mut now = Instant::now();
         let mut screens = [vec![1, 2, 3, 4], vec![3, 1, 5]];
-        for next in [true, false] {
+        for next in [false, true] {
             for step in 0..12 {
                 for (screen, ids) in screens.iter_mut().enumerate() {
                     let apps = ids
@@ -702,7 +703,7 @@ mod tests {
                     } else {
                         &[3, 1, 5]
                     };
-                    let index = if next { step + 1 } else { 11 - step };
+                    let index = if next { 11 - step } else { step + 1 };
                     let expected = initial[index % initial.len()];
                     assert_eq!(target.0 as usize, screen * 10 + expected);
                     // 置前后其余窗口相对顺序保持不变。
