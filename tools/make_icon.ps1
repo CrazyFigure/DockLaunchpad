@@ -1,4 +1,4 @@
-﻿# 生成晴空系列主图标和启动台入口，共用 100 × 100 设计坐标。
+﻿# 生成晴空系列主图标、启动台和设置入口，共用 100 × 100 设计坐标。
 # 用法：pwsh -File tools/make_icon.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -30,7 +30,29 @@ function Fill-IconPath($g, $path, [string[]]$colors) {
     $path.Dispose()
 }
 
-function New-IconPng([int]$size, [switch]$Launchpad) {
+# 以图标中心为原点，旋转拼接八个圆角齿，中心镂空露出蓝色底板。
+function Draw-SettingsGear($g, $ice) {
+    $gear = [Drawing.Drawing2D.GraphicsPath]::new()
+    for ($i=0;$i -lt 8;$i++) {
+        $part = [Drawing.Drawing2D.GraphicsPath]::new()
+        $part.AddBezier(-9.95,-24.02,-7,-25,-7,-26,-6.4,-30.5)
+        $part.AddBezier(-6.4,-30.5,-6,-33.6,-5,-34,-2.8,-34)
+        $part.AddLine(-2.8,-34,2.8,-34)
+        $part.AddBezier(2.8,-34,5,-34,6,-33.6,6.4,-30.5)
+        $part.AddBezier(6.4,-30.5,7,-26,7,-25,9.95,-24.02)
+        $m=[Drawing.Drawing2D.Matrix]::new()
+        $m.Rotate(45*$i)
+        $part.Transform($m)
+        $gear.AddPath($part,$true)
+        $part.Dispose()
+        $m.Dispose()
+    }
+    $gear.CloseFigure()
+    $gear.AddEllipse(-16,-16,32,32)
+    Fill-IconPath $g $gear $ice
+}
+
+function New-IconPng([int]$size, [switch]$Launchpad, [switch]$Settings) {
     # 超采样后统一缩小，保留小尺寸下的圆角和网格间隙。
     $base = 800
     $bmp = New-Object System.Drawing.Bitmap $base, $base
@@ -48,11 +70,19 @@ function New-IconPng([int]$size, [switch]$Launchpad) {
     $ice = @('ffffff','c7eeff')
     $blue = @('ffffff','92cfff')
     $cyan = @('9dffff','42dfff')
-    if ($Launchpad) {
-        # 启动台沿用 A 的三块方格和右上四芒星。
-        Fill-IconPath $g (New-RoundedPath 21 21 26 26 7) $ice
-        Fill-IconPath $g (New-RoundedPath 21 53 26 26 7) $blue
-        Fill-IconPath $g (New-RoundedPath 53 53 26 26 7) $ice
+    if ($Launchpad -or $Settings) {
+        if ($Settings) {
+            $g.TranslateTransform(50,50)
+            Draw-SettingsGear $g $ice
+            # E 稿把启动台星芒缩至七成，将原中心 (66,34) 对齐齿轮中心。
+            $g.ScaleTransform(0.7,0.7)
+            $g.TranslateTransform(-66,-34)
+        } else {
+            # 启动台沿用 A 的三块方格和右上四芒星。
+            Fill-IconPath $g (New-RoundedPath 21 21 26 26 7) $ice
+            Fill-IconPath $g (New-RoundedPath 21 53 26 26 7) $blue
+            Fill-IconPath $g (New-RoundedPath 53 53 26 26 7) $ice
+        }
         $star = [System.Drawing.Drawing2D.GraphicsPath]::new()
         $star.AddBezier(64,19,65.3,15,66.7,15,68,19)
         $star.AddBezier(68,19,71,29,72,29,81,32)
@@ -114,7 +144,8 @@ function New-IconPng([int]$size, [switch]$Launchpad) {
     ,$ms.ToArray()
 }
 
-# 启动台在应用内按实际槽位缩放。
+# 两个入口在应用内按实际槽位缩放。
+[System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot '..\assets\settings.png'), (New-IconPng 256 -Settings))
 [System.IO.File]::WriteAllBytes((Join-Path $PSScriptRoot '..\assets\launchpad.png'), (New-IconPng 256 -Launchpad))
 $sizes = @(16, 24, 32, 48, 64, 128, 256)
 $images = @()

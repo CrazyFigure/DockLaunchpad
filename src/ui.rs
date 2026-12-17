@@ -4397,35 +4397,12 @@ pub fn draw_finder_icon(sf: &mut Surface, cx: f32, cy: f32, size: f32) {
     sf.stroke_rrect(&r, rad, 1.0, (1.0, 1.0, 1.0, 0.42));
 }
 
-/// 绘制精致仿 macOS 风格「系统设置」圆角金属齿轮图标。
+/// Dock 设置入口使用晴空系列星芒齿轮，与启动台保持相同可见宽度。
 pub fn draw_settings_icon(sf: &mut Surface, cx: f32, cy: f32, size: f32) {
-    let half = size * 0.46;
-    let r = RECT {
-        left: (cx - half).round() as i32,
-        top: (cy - half).round() as i32,
-        right: (cx + half).round() as i32,
-        bottom: (cy + half).round() as i32,
-    };
-    let rad = size * 0.21;
-    let sh = RECT { left: r.left, top: r.top + (size * 0.05) as i32, right: r.right, bottom: r.bottom + (size * 0.06) as i32 };
-    sf.fill_rrect(&sh, rad, (0.0, 0.0, 0.0, 0.24));
-    // 银灰金属外壳
-    sf.fill_rrect_vgrad(&r, rad, rgb(0xE8EAEF, 1.0), rgb(0xA6ABB5, 1.0));
-    sf.stroke_rrect(&r, rad, 1.0, (1.0, 1.0, 1.0, 0.55));
-    // 内凹深灰圆盘
-    sf.fill_circle(cx, cy, size * 0.34, rgb(0x464952, 0.96));
-    sf.stroke_circle(cx, cy, size * 0.34, 1.0, (0.0, 0.0, 0.0, 0.25));
-    // 12 齿精密亮银齿轮
-    let gear_col = rgb(0xE5E7EC, 1.0);
-    let tooth_w = (size * 0.072).max(2.0);
-    for i in 0..12 {
-        let a = i as f32 * (std::f32::consts::TAU / 12.0);
-        let (dx, dy) = (a.cos(), a.sin());
-        sf.thick_line(cx + dx * size * 0.19, cy + dy * size * 0.19, cx + dx * size * 0.29, cy + dy * size * 0.29, tooth_w, gear_col);
+    static ICON: OnceLock<Option<IconPixels>> = OnceLock::new();
+    if let Some(icon) = ICON.get_or_init(|| decode_badge(include_bytes!("../assets/settings.png"))) {
+        sf.draw_icon_bilinear(icon, cx, cy, size * (0.92 / 0.96), false, 0.0);
     }
-    sf.fill_circle(cx, cy, size * 0.22, gear_col);
-    sf.fill_circle(cx, cy, size * 0.115, rgb(0x5A5E68, 1.0));
-    sf.stroke_circle(cx, cy, size * 0.115, 1.0, (1.0, 1.0, 1.0, 0.35));
 }
 
 /// 只解码一次内嵌的 256px 图稿，复用现有的预乘像素转换与缩放逻辑。
@@ -4814,6 +4791,21 @@ mod tests {
         assert!(red(56, 45) > 170 && red(57, 45) < 130);
         assert!(red(39, 24) < 110 && red(50, 80) > 235);
         assert_eq!(buf[0], 0);
+    }
+
+    #[test]
+    fn settings_icon_renders_gear_and_sparkle() {
+        // 小尺寸和悬停放大时，青色星芯与冰白轮齿之间仍应露出蓝底。
+        for size in [32.0, 48.5, 96.0] {
+            let mut buf = vec![0u32; 128 * 128];
+            let mut sf = Surface { w: 128, h: 128, ptr: buf.as_mut_ptr(), clip: None };
+            draw_settings_icon(&mut sf, 64.0, 64.0, size);
+            let pixel = |offset: f32| buf[64 * 128 + 64 + (size * offset) as usize];
+            assert!((pixel(0.0) >> 8 & 255) > 220 && (pixel(0.0) >> 16 & 255) < 170);
+            assert!((pixel(0.14) >> 16 & 255) < 120);
+            assert!((pixel(0.28) >> 16 & 255) > 180);
+            assert_eq!(pixel(0.5), 0);
+        }
     }
 
     #[test]
