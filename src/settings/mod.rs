@@ -1897,9 +1897,6 @@ impl Dlg {
     /// 点击 / 键盘激活；`dir` 为键盘调整方向（-1 / +1），鼠标为 0。
     fn activate(&mut self, app: &mut App, hit: Hit, dc: HDC, l: &Layout, dir: i32) {
         match hit {
-            Hit::Close => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
             Hit::Nav(p) => {
                 self.navigate(p, app);
                 if p == Page::Topbar {
@@ -3397,6 +3394,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         (*ptr).rebuild_fonts();
         return LRESULT(0);
     }
+    // 销毁会同步进入 WM_DESTROY 并释放 Dlg，关闭消息不再借用对话框和 App。
+    if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_DESTROY {
         (*ptr).dispose();
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3424,6 +3426,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
     })
+}
+
+/// 输入处理必须在这里结束，等当前消息返回后再销毁窗口，避免布局和提示访问已释放的 Dlg。
+fn request_close(hwnd: HWND) -> LRESULT {
+    unsafe {
+        if PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+            // 队列已满时仍允许关闭，调用方直接返回，不再访问窗口状态。
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    LRESULT(0)
 }
 
 fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3769,6 +3782,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     app.persist();
                     dlg.update_tip(&l, app, dc, hit);
                 } else if !was_scrollbar_drag && pressed != Hit::None && pressed == hit {
+                    if hit == Hit::Close {
+                        return request_close(hwnd);
+                    }
                     dlg.activate(app, hit, dc, &l, 0);
                     // 激活后行结构可能变化（如展开/收起「更多设置」或切换标签页），重新计算布局再更新悬停与提示
                     let l_after = dlg.layout(dc, app);
@@ -3831,8 +3847,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         let _ = InvalidateRect(hwnd, None, false);
                         return LRESULT(0);
                     }
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
+                    return request_close(hwnd);
                 }
                 if is(VK_TAB) {
                     let items = dlg.focusables(&l, dc, app);
@@ -3865,6 +3880,9 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     }
                 } else if is(VK_RETURN) || is(VK_SPACE) {
                     if let Some(h) = dlg.focus {
+                        if h == Hit::Close {
+                            return request_close(hwnd);
+                        }
                         dlg.hover_row = dlg.hit_row(h);
                         dlg.activate(app, h, dc, &l, 0);
                         dlg.hover_row = dlg.hit_row(h);
@@ -3907,10 +3925,6 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 LRESULT(0)
             }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -3919,6 +3933,43 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 真实窗口反复切页、展开后关闭，验证输入返回前状态仍有效，分派关闭消息后窗口已销毁。
+    #[test]
+    fn settings_close_after_navigation() {
+        crate::app::tests::with_test_dock(|app| unsafe {
+            for key in [None, Some(VK_RETURN), Some(VK_SPACE), Some(VK_ESCAPE)] {
+                let settings = Settings::open(app).unwrap();
+                let hwnd = settings.hwnd();
+                let close = {
+                    let dlg = &mut *settings.dlg;
+                    for (page, _) in NAV {
+                        dlg.navigate(page, app);
+                        if dlg.rows.iter().any(|row| matches!(row, Row::MoreToggle(_))) {
+                            dlg.toggle_more();
+                        }
+                    }
+                    dlg.focus = Some(Hit::Close);
+                    dlg.layout(dlg.dc(), app).close
+                };
+                if let Some(vk) = key {
+                    let _ = SendMessageW(hwnd, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
+                } else {
+                    // 用关闭按钮中心坐标走实际按下、捕获、抬起路径。
+                    let x = (close.left + close.right) / 2;
+                    let y = (close.top + close.bottom) / 2;
+                    let pos = LPARAM(((y << 16) | x) as isize);
+                    let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), pos);
+                    let _ = SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), pos);
+                }
+                assert!(settings.is_open());
+                let mut msg = MSG::default();
+                assert!(PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+                let _ = DispatchMessageW(&msg);
+                assert!(!settings.is_open());
+            }
+        });
+    }
 
     #[test]
     fn hotkey_fields_map_to_slots() {
