@@ -1651,7 +1651,7 @@ pub fn running_apps() -> Vec<RuntimeApp> {
     apps
 }
 
-/// 只在内存保留最近 128 个前台窗口。用进程号校验句柄复用，不记录标题或内容。
+/// 只在内存保留最近 128 次前台事件，保留往返切换的先后顺序。用进程号校验句柄复用，不记录标题或内容。
 static RECENT_FOREGROUNDS: Mutex<Vec<((isize, u32), Instant)>> = Mutex::new(Vec::new());
 
 /// 前台事件只登记窗口身份，屏幕归属、可切换性和应用去重留到横滑时判断。
@@ -1660,7 +1660,7 @@ fn remember_foreground(hwnd: HWND) {
     if root.is_invalid() { return; }
     let key = (root.0 as isize, window_pid(root));
     let mut recent = RECENT_FOREGROUNDS.lock().unwrap_or_else(|e| e.into_inner());
-    recent.retain(|(old, _)| old.0 != key.0);
+    if recent.last().is_some_and(|(old, _)| *old == key) { return; }
     if recent.len() == 128 {
         recent.remove(0);
     }
@@ -1668,8 +1668,8 @@ fn remember_foreground(hwnd: HWND) {
 }
 
 /// 横滑时一次性取得快照，避免枚举窗口时反复加锁。
-pub(crate) fn recent_foregrounds() -> HashMap<(isize, u32), Instant> {
-    RECENT_FOREGROUNDS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
+pub(crate) fn recent_foregrounds() -> Vec<((isize, u32), Instant)> {
+    RECENT_FOREGROUNDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn install(main_hwnd: HWND) {

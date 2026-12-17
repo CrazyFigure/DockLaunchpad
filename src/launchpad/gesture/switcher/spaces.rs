@@ -52,9 +52,8 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
 unsafe fn candidates(
     scan: &Scan,
     owner: HWND,
-) -> (Vec<(String, HWND)>, HWND, HashMap<isize, Instant>) {
-    let history = monitor::recent_foregrounds();
-    let mut recent = HashMap::<isize, Instant>::new();
+) -> (Vec<(String, HWND)>, HWND, Vec<(HWND, Instant)>) {
+    let mut items = HashMap::new();
     let mut entries = Vec::new();
     let mut active = None;
     for &(hwnd, large) in &scan.windows {
@@ -64,18 +63,13 @@ unsafe fn candidates(
         if !IsIconic(hwnd).as_bool() && (hwnd == owner || active.is_none()) {
             active = Some(item);
         }
-        if let Some(&at) = history.get(&key) {
-            recent
-                .entry(item.0 as isize)
-                .and_modify(|prev| *prev = (*prev).max(at))
-                .or_insert(at);
-        }
+        items.insert(key, item);
         if large {
             entries.push((format!("{}:{}", key.0, key.1), hwnd));
         }
     }
     entries.push(("desktop".into(), DESKTOP));
-    (entries, active.unwrap_or(DESKTOP), recent)
+    (entries, active.unwrap_or(DESKTOP), super::foreground_visits(&items))
 }
 
 /// 切到桌面仅收起本屏铺满的窗口。自底向上处理，避免依次激活中间窗口打乱最近使用顺序。
@@ -249,7 +243,7 @@ mod tests {
         let mut series = SwipeSeries::default();
         for next in [true, false] {
             assert_eq!(
-                series.select(&entries, DESKTOP, &HashMap::new(), next, Instant::now()),
+                series.select(&entries, DESKTOP, &[], next, Instant::now()),
                 None
             );
         }

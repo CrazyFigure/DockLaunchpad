@@ -302,7 +302,10 @@ impl Preview {
                 let _ = DwmFlush();
             }
         }
-        self.series.last = Some((target, Instant::now()));
+        // 以交接完成为界，手势自身产生的前台事件不参与手动重排。
+        if let Some((_, end)) = &mut self.series.last {
+            *end = Instant::now();
+        }
         orders.insert((screen, spaces), self.series);
     }
 }
@@ -400,7 +403,7 @@ mod tests {
         let now = Instant::now();
         let (a, b, c) = (HWND(1 as _), HWND(2 as _), HWND(3 as _));
         let apps = [("B".into(), b), ("C".into(), c), ("A".into(), a)];
-        let recent = HashMap::from([(1, now), (3, now - Duration::from_secs(1))]);
+        let recent = [(c, now - Duration::from_secs(1)), (a, now)];
         for source in [Source::Mouse, Source::Pad] {
             for swap_lr in [false, true] {
                 let cfg = GesturesCfg {
