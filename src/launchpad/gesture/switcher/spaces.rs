@@ -136,7 +136,11 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
     let mon = scan.mon;
     if GetForegroundWindow() == fg {
         // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
-        let frame = super::backdrop::Backdrop::capture(mon.work);
+        // 包含顶部菜单栏，底部常驻 Dock 和系统任务栏留在各自的保留区。
+        let frame = super::backdrop::Backdrop::capture(windows::Win32::Foundation::RECT {
+            top: mon.rect.top,
+            ..mon.work
+        });
         if GetForegroundWindow() != fg {
             return;
         }
@@ -153,6 +157,7 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
             std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(frame) = frame {
+            super::pages::handoff();
             frame.reveal_desktop(next);
         }
     }

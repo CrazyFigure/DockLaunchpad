@@ -125,6 +125,8 @@ struct Preview {
     goal: f32,
     speed: f32,
     last_frame: Option<Instant>,
+    // 所有画面释放后才恢复后台采样。
+    session: pages::Session,
 }
 
 impl Preview {
@@ -156,15 +158,20 @@ impl Preview {
         if GetForegroundWindow() != fg || (target == owner && !IsIconic(target).as_bool()) {
             return None;
         }
+        let session = pages::Session::begin(screen);
         let slide = if desktop.is_some() {
             None
         } else {
             if !on_screen(target, screen) {
                 return None;
             }
-            Slide::new(active, target)
+            Slide::new(active, target).map(|mut slide| {
+                slide.prepare_pages(*mon, target, spaces && active.is_invalid());
+                slide
+            })
         };
         Some(Self {
+            session,
             route,
             fg,
             target,
@@ -237,6 +244,7 @@ impl Preview {
             return;
         }
         if let Some(scan) = self.desktop {
+            self.session.desktop();
             spaces::commit_desktop(scan, self.fg, left);
         } else {
             if !(if spaces {
@@ -268,6 +276,12 @@ impl Preview {
             }
             if GetForegroundWindow() == self.fg {
                 activate_visible(target, self.fg, self.slide.is_some());
+            }
+            if self.slide.as_ref().is_some_and(|s| s.bars.is_some())
+                && crate::dock::items::window_is_active(target, GetForegroundWindow())
+            {
+                pages::handoff();
+                let _ = DwmFlush();
             }
             if cover.is_some() {
                 // 覆盖系统还原过渡，切走焦点时立即让出画面。先撤下旧尺寸的实时层。
@@ -322,6 +336,7 @@ fn run() {
                 Some(Input::Drag(route, progress)) => {
                     last = Instant::now();
                     if tracking != Some(route) {
+                        drop(preview.take());
                         preview = Preview::begin(&mut orders, route);
                         tracking = Some(route);
                     }
@@ -332,6 +347,7 @@ fn run() {
                 Some(Input::Release(route)) => {
                     // 快划可能在首帧显示前就已松手，仍按原来的完整动画切换。
                     if tracking != Some(route) {
+                        drop(preview.take());
                         preview = Preview::begin(&mut orders, route);
                     }
                     if let Some(p) = preview.take() {

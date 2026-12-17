@@ -1,5 +1,6 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
 mod backdrop;
+pub(crate) mod pages;
 mod tracking;
 pub(crate) use tracking::{cancel, drag, release, Source};
 mod spaces;
@@ -176,6 +177,9 @@ unsafe fn activate_visible(target: HWND, fg: HWND, wait_frame: bool) {
 
 /// 透明宿主只承载合成器缩略图，坐标限于目标屏工作区，跨屏时不会扫过旁边的屏幕。
 struct Slide {
+    // 桌面没有独立的应用句柄，从桌面出发时用整页副本承载普通窗口和图标。
+    desktop: Option<backdrop::Backdrop>,
+    bars: Option<pages::Bars>,
     area: RECT,
     shade: Option<Host>,
     incoming: Layer,
@@ -322,7 +326,7 @@ impl Drop for Layer {
 }
 
 impl Host {
-    /// 两类过渡层都限制在当前屏工作区，且不参与焦点切换。
+    /// 过渡层只覆盖本屏指定区域，不参与焦点切换。
     unsafe fn new(area: RECT, style: WINDOW_EX_STYLE) -> Option<Self> {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
@@ -390,6 +394,8 @@ impl Slide {
         };
         let incoming = Layer::new(host.0, target, area)?;
         Some(Self {
+            desktop: None,
+            bars: None,
             host,
             area,
             shade,
@@ -398,9 +404,28 @@ impl Slide {
         })
     }
 
+    /// 仅正式手势请求主线程生成目标顶栏。全屏窗口沿用整屏尺寸，不为顶栏压缩应用。
+    unsafe fn prepare_pages(&mut self, mon: win32::MonitorInfo, target: HWND, from_desktop: bool) {
+        self.bars = pages::Bars::new(mon, target);
+        if from_desktop {
+            self.desktop = backdrop::Backdrop::read(self.area);
+        }
+    }
+
     /// 跟手和松手动画共用相同的两页坐标，进度为零时原窗口完全可见。
     unsafe fn present(&self, next: bool, progress: f32) -> bool {
-        let (mut incoming, mut outgoing) = offsets(self.incoming.bounds.right, next, progress);
+        let (page_in, page_out) = offsets(self.incoming.bounds.right, next, progress);
+        if let Some(bars) = &self.bars {
+            if !bars.present(page_in, page_out) {
+                return false;
+            }
+        }
+        if let Some(page) = &self.desktop {
+            if page.present(page_out).is_err() {
+                return false;
+            }
+        }
+        let (mut incoming, mut outgoing) = (page_in, page_out);
         if self.shade.is_some() {
             incoming = self.incoming.shift(!next, 1.0 - progress);
             if let Some(layer) = &self.outgoing {
@@ -718,6 +743,11 @@ mod tests {
                     counters.WorkingSetSize,
                 )
             };
+            // 有其他置顶程序时，测试窗首帧可能晚于 DwmFlush；确认看见测试底色后再取基准。
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while sample() != [GetSysColor(COLOR_WINDOWFRAME); 2] && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let before = sample();
             let fg = GetForegroundWindow();
             let mut records = Vec::new();
@@ -891,6 +921,11 @@ mod tests {
             for _ in 0..4 {
                 DwmFlush().unwrap();
             }
+            // 避免把系统的开窗动画当作最终背景颜色。
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pixel(50) != GetSysColor(COLOR_WINDOWFRAME) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let before = [pixel(50), pixel(250)];
             let slide = Slide::new(HWND::default(), white).unwrap();
             assert!(slide.incoming.translate(200));
@@ -920,13 +955,43 @@ mod tests {
                     DwmFlush().unwrap();
                 }
                 assert_eq!(pixel(50), 0xffffff);
+                let desktop = frame.behind().unwrap();
+                assert_eq!(
+                    desktop.pixel(50 + x - area.left, y + 60 - area.top),
+                    before[0]
+                );
+                // 入页与出页必须同时按整屏宽度平移，桌面边缘不能覆盖仍在屏内的旧页。
+                let incoming = if dx < 0 {
+                    area.right - area.left + dx
+                } else {
+                    dx - (area.right - area.left)
+                };
+                desktop.present(incoming).unwrap();
                 frame.present(dx).unwrap();
                 for _ in 0..3 {
                     DwmFlush().unwrap();
                 }
                 assert_eq!(pixel(sample), 0xffffff);
+                // 入页来自屏幕另一侧，按位移反推其采样点；归位后才应露出白窗下方原有的黑色。
+                let edge = if dx > 0 {
+                    dx / 2
+                } else {
+                    area.right - area.left + dx / 2
+                };
+                assert_eq!(
+                    pixel(edge + area.left - x),
+                    desktop.pixel(edge - incoming, y + 60 - area.top)
+                );
+                desktop.present(0).unwrap();
+                frame
+                    .present((area.right - area.left) * dx.signum())
+                    .unwrap();
+                for _ in 0..3 {
+                    DwmFlush().unwrap();
+                }
                 assert_eq!(pixel(50), before[0]);
                 drop(frame);
+                drop(desktop);
 
                 // 从最小化还原时，原前台交给目标也不能打断滑入。
                 let cover = backdrop::Backdrop::capture(area).unwrap();

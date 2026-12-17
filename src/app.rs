@@ -37,6 +37,7 @@ use crate::dock::render::{render, RenderCtx};
 use crate::dock::Dock;
 use crate::guard::Heartbeat;
 use crate::hotkey;
+use crate::launchpad::gesture::switcher::pages;
 use crate::launchpad::{
     Launchpad, WM_APP_LP_ICON_READY, WM_APP_LP_OPEN_SETTINGS, WM_APP_LP_SCAN_NOTIFY,
     WM_APP_LP_SYNC_SETTINGS, WM_APP_LP_VISIBILITY,
@@ -2027,6 +2028,10 @@ impl App {
             let hmon = bar.monitor.hmonitor.0 as isize;
             if let Some(target_hwnd) = Self::bar_fusion_target(&self.snap, hmon, cfg) {
                 if bar.fused_hwnd != target_hwnd || bar.mode != crate::topbar::ColorMode::Fused {
+                    // 横滑副本与真实顶栏使用相同起始色，避免切入时先闪回上一个应用的颜色。
+                    if let Some(rgb) = pages::preview_color(hmon, target_hwnd) {
+                        bar.set_fused_target(Some(rgb), bar.desktop_base, true);
+                    }
                     bar.fused_hwnd = target_hwnd;
                     bar.color_dirty = true;
                 }
@@ -2249,6 +2254,10 @@ impl App {
 
     /// 依次为待取色的顶栏启动后台采样；目标变更时递增代次以废止旧结果。
     fn sample_topbar(&mut self, kind: CaptionSample) {
+        // 动画中的采样区横跨两个应用，保留待取色标记，交接完再采样。
+        if pages::active() {
+            return;
+        }
         if !self.config.topbar.adaptive_maximized_color || self.snap.fullscreen {
             return;
         }
@@ -2308,6 +2317,15 @@ impl App {
         self.color_sampling = None;
         let CaptionResult { token, hmon, target, kind, rgb } =
             *unsafe { Box::from_raw(lparam as *mut CaptionResult) };
+        // 刚起滑时仍可能有上一轮取色在途，不能把两页混合色记入应用缓存。
+        if pages::active() {
+            for bar in &mut self.topbars {
+                if bar.fused_hwnd == target && target != 0 {
+                    bar.color_dirty = true;
+                }
+            }
+            return;
+        }
         // 后台取色期间可能切换了前台窗口或打开菜单，快速复查不能覆盖新状态。
         if token != self.color_token || (kind == CaptionSample::AfterInput
             && (target != self.snap.foreground || self.has_topbar_overlay()))
@@ -2326,6 +2344,7 @@ impl App {
                     bar.color_dirty = false;
                 }
                 if let Some(rgb) = rgb {
+                    pages::remember_color(target, rgb);
                     applied |= bar.set_fused_target(Some(rgb), bar.desktop_base, instant);
                 }
             }
@@ -2589,6 +2608,11 @@ impl App {
         if self.topbars.is_empty() || self.tray_work.is_some() || self.snap.fullscreen
             || self.tray_gate.has_active_menu() || matches!(self.tray_seed, TraySeed::Loading(_))
         {
+            return;
+        }
+        // 避免滑动时托盘采样弹出原生任务栏。保留刷新请求，结束后再取最新图标。
+        if pages::active() {
+            self.tray_force_capture = true;
             return;
         }
         let reading_overflow = self.tray_details_pending;
@@ -3146,11 +3170,21 @@ impl App {
     }
 
     /// 启动台显示期间同时禁止 Dock 和边缘触发窗，避免刷新层级时重新浮出。
-    fn dock_state(&self, i: usize) -> (bool, bool) {
+    pub(crate) fn dock_state(&self, i: usize) -> (bool, bool) {
         if self.launchpad_covers_dock(i) {
             return (false, false);
         }
-        self.dock_base_state(i)
+        let state = self.dock_base_state(i);
+        if let Some(dock) = self.docks.get(i) {
+            // 滑过桌面时只延后智能模式的自动显示，保留底边主动唤出及原有工作区。
+            if state.0 && self.config.dock.hide_mode == "smart_maximized"
+                && !self.dock_revealed && !dock.want_visible
+                && pages::delay_dock(dock.monitor.hmonitor.0 as isize)
+            {
+                return (false, true);
+            }
+        }
+        state
     }
 
     /// 按用户设置和前台窗口计算常规显隐及边缘唤起状态。
@@ -3582,6 +3616,8 @@ impl App {
         let n = self.docks.len();
         let transition = self.config.topbar.color_transition_ms;
         for i in 0..n {
+            // 连滑结束后继续计时到延迟届满，避免无后续输入时 Dock 一直隐藏。
+            animating |= pages::delay_dock(self.docks[i].monitor.hmonitor.0 as isize);
             let (want, hidden) = self.dock_state(i);
             let cfg = &self.config.dock;
             let appearance = &self.config.appearance;
@@ -7444,6 +7480,25 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
             }
         }
+        pages::WM_PAGES => {
+            if wparam.0 == pages::SESSION_CHANGED {
+                pages::clear_preview();
+            }
+            if pages::active() {
+                app.cancel_background_tray_refresh();
+            } else {
+                app.ensure_frame();
+                app.flush_pending_color_samples();
+                if app.tray_force_capture || app.tray_details_pending {
+                    app.refresh_tray();
+                }
+            }
+            if wparam.0 == pages::RENDER_BAR {
+                pages::render(app);
+            } else if wparam.0 == pages::HANDOFF_BAR {
+                pages::repaint(app);
+            }
+        }
         WM_APP_COLOR => app.on_color(lparam.0),
         WM_APP_DOCK_COLOR => app.on_dock_color(lparam.0),
         crate::dock::icons::WM_APP_ICON => app.on_icon(lparam.0),
@@ -7530,7 +7585,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::TopbarCfg;
     use crate::monitor::MaximizedWindow;
@@ -8248,7 +8303,7 @@ mod tests {
     }
 
     /// 隔离真实 Dock 窗口和临时配置，不修改正在运行的实例。
-    fn with_test_dock(check: impl FnOnce(&mut App)) {
+    pub(crate) fn with_test_dock(check: impl FnOnce(&mut App)) {
         use crate::dock::items::{Entry, EntryList};
 
         let dir = tempfile::tempdir().unwrap();
