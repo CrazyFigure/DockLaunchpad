@@ -36,6 +36,7 @@ enum Input {
     Drag(Route, f32),
     Release(Route),
     Cancel(Source),
+    Refresh(bool),
 }
 
 /// 高频移动只保留最新坐标，最多额外保留一次松手，避免 DWM 繁忙时积压旧帧。
@@ -43,11 +44,15 @@ enum Input {
 struct Pending {
     motion: Option<Input>,
     end: Option<Input>,
+    // 高频窗口通知合并为最后一次模式，实际手势始终优先。
+    refresh: Option<bool>,
+    invalidate: bool,
 }
 
 impl Pending {
     fn push(&mut self, event: Input) {
         match event {
+            Input::Refresh(spaces) => self.refresh = Some(spaces),
             Input::Drag(..) => self.motion = Some(event),
             Input::Release(_) => {
                 self.motion = None;
@@ -69,8 +74,15 @@ impl Pending {
         self.motion.is_some() || matches!(self.end, Some(Input::Release(_)))
     }
 
-    fn pop(&mut self) -> Option<Input> {
-        self.end.take().or_else(|| self.motion.take())
+    /// 预热不能插入跟手过程或排到已到达的下一划之前。
+    fn pop(&mut self, tracking: bool) -> Option<Input> {
+        self.end.take().or_else(|| self.motion.take()).or_else(|| {
+            if tracking {
+                None
+            } else {
+                self.refresh.take().map(Input::Refresh)
+            }
+        })
     }
 }
 
@@ -78,12 +90,21 @@ static QUEUE: (Mutex<Pending>, Condvar) = (
     Mutex::new(Pending {
         motion: None,
         end: None,
+        refresh: None,
+        invalidate: false,
     }),
     Condvar::new(),
 );
 static WORKER: OnceLock<()> = OnceLock::new();
 
-fn submit(event: Input) {
+/// 前台变化和成员变更通知只排队，主线程不计算邻居。
+pub(crate) fn refresh(cfg: &GesturesCfg, invalidate: bool) {
+    if cfg.enabled || cfg.touchpad {
+        submit(Input::Refresh(cfg.window_spaces), invalidate);
+    }
+}
+
+fn submit(event: Input, invalidate: bool) {
     if matches!(event, Input::Cancel(_)) && WORKER.get().is_none() {
         return;
     }
@@ -93,26 +114,52 @@ fn submit(event: Input) {
             .spawn(run);
     });
     let (lock, wake) = &QUEUE;
-    lock.lock().unwrap().push(event);
+    let mut pending = lock.lock().unwrap();
+    pending.invalidate |= invalidate;
+    pending.push(event);
+    drop(pending);
     wake.notify_one();
 }
 
 pub(crate) fn drag(source: Source, screen: isize, left: bool, cfg: &GesturesCfg, progress: f32) {
-    submit(Input::Drag(
-        Route::new(source, screen, left, cfg),
-        progress.clamp(0., 1.0),
-    ));
+    submit(
+        Input::Drag(
+            Route::new(source, screen, left, cfg),
+            progress.clamp(0., 1.0),
+        ),
+        false,
+    );
 }
 
 pub(crate) fn release(source: Source, screen: isize, left: bool, cfg: &GesturesCfg) {
-    submit(Input::Release(Route::new(source, screen, left, cfg)));
+    submit(Input::Release(Route::new(source, screen, left, cfg)), false);
 }
 
 pub(crate) fn cancel(source: Source) {
-    submit(Input::Cancel(source));
+    submit(Input::Cancel(source), false);
 }
 
 type Orders = HashMap<(isize, bool), SwipeSeries>;
+type Plans = HashMap<(isize, bool), prefetch::Prepared>;
+
+/// 本屏只枚举一次。连滑已到达时停止预热其余屏幕，由实时路径接管。
+unsafe fn prepare(orders: &Orders, plans: &mut Plans, spaces: bool) {
+    plans.clear();
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() {
+        return;
+    }
+    for mon in win32::all_monitors() {
+        if QUEUE.0.lock().unwrap().next_swipe() || GetForegroundWindow() != fg {
+            break;
+        }
+        let key = (mon.hmonitor.0 as isize, spaces);
+        if let Some(c) = Candidates::read(mon, fg, spaces) {
+            let base = orders.get(&key).cloned().unwrap_or_default();
+            plans.insert(key, prefetch::Prepared::build(&c, &base, fg, 2));
+        }
+    }
+}
 
 /// 低级钩子会吞掉右键按下，系统按键状态不能代表用户是否还在慢滑。
 /// 保留长按预览，失去抬手包时仍有最终释放期限。
@@ -142,8 +189,8 @@ struct Preview {
 }
 
 impl Preview {
-    /// 每次手势只枚举一次。使用顺序副本，取消后不会消耗下一次连滑的位置。
-    unsafe fn begin(orders: &mut Orders, route: Route) -> Option<Self> {
+    /// 优先使用当前屏预选的相邻窗口，预测失效时实时枚举；只在交接成功后推进游标。
+    unsafe fn begin(orders: &mut Orders, plans: &mut Plans, route: Route) -> Option<Self> {
         let Route {
             screen,
             spaces,
@@ -155,19 +202,37 @@ impl Preview {
             *mode == spaces && monitors.iter().any(|m| m.hmonitor.0 as isize == *id)
         });
         let mon = monitors.iter().find(|m| m.hmonitor.0 as isize == screen)?;
-        let mut series = orders.get(&(screen, spaces)).cloned().unwrap_or_default();
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
             return None;
         }
-        let owner = GetAncestor(fg, GA_ROOTOWNER);
-        let (active, target, desktop) = if spaces {
-            spaces::select(&mut series, *mon, fg, next)?
+        let key = (screen, spaces);
+        let cached = plans
+            .get_mut(&key)
+            .and_then(|plan| plan.take(*mon, fg, next, spaces));
+        let (choice, desktop) = if let Some(choice) = cached {
+            (choice, None)
         } else {
-            let (active, target) = select_app(&mut series, screen, owner, next)?;
-            (active, target, None)
+            plans.remove(&key);
+            let candidates = Candidates::read(*mon, fg, spaces)?;
+            let series = orders.get(&key).cloned().unwrap_or_default();
+            let choice = candidates.choose(series, next)?;
+            let desktop = if choice.target.is_invalid() {
+                candidates.desktop
+            } else {
+                None
+            };
+            (choice, desktop)
         };
-        if GetForegroundWindow() != fg || (target == owner && !IsIconic(target).as_bool()) {
+        let prefetch::Choice {
+            active,
+            target,
+            series,
+            hint,
+        } = choice;
+        if GetForegroundWindow() != fg
+            || (target == GetAncestor(fg, GA_ROOTOWNER) && !IsIconic(target).as_bool())
+        {
             return None;
         }
         let session = pages::Session::begin(screen);
@@ -178,7 +243,7 @@ impl Preview {
                 return None;
             }
             // 主线程可在 DWM 注册两张缩略图期间绘制顶栏。
-            let bars = pages::Bars::request(*mon, target);
+            let bars = pages::Bars::request(*mon, target, hint);
             Slide::new(active, target).map(|mut slide| {
                 slide.bars = bars.and_then(|rx| pages::Bars::receive(rx));
                 if spaces && active.is_invalid() {
@@ -232,7 +297,7 @@ impl Preview {
         }
     }
 
-    unsafe fn finish(mut self, orders: &mut Orders, commit: bool) {
+    unsafe fn finish(mut self, orders: &mut Orders, plans: &mut Plans, commit: bool) {
         if !self.valid() {
             return;
         }
@@ -312,21 +377,27 @@ impl Preview {
             *end = Instant::now();
         }
         orders.insert((screen, spaces), self.series);
+        // 下一划已在队列里时直接使用第二个邻居，否则空闲后补齐两边。
+        if let Some(plan) = plans.get_mut(&(screen, spaces)) {
+            plan.advance(target);
+        }
     }
 }
 
 /// 空闲时无限等待。持有宿主窗口时泵送消息，并在丢失抬手包后释放缩略图。
 fn run() {
     let mut orders = Orders::new();
+    let mut plans = Plans::new();
     let mut preview: Option<Preview> = None;
     let mut tracking = None;
     let mut last = Instant::now();
     loop {
         let (lock, wake) = &QUEUE;
-        let event = {
+        let (event, invalidate) = {
             let mut pending = lock.lock().unwrap();
             if pending.motion.is_none()
                 && pending.end.is_none()
+                && (tracking.is_some() || pending.refresh.is_none())
                 && !preview.as_ref().is_some_and(Preview::catching_up)
             {
                 pending = if tracking.is_some() {
@@ -337,8 +408,15 @@ fn run() {
                     wake.wait(pending).unwrap()
                 };
             }
-            pending.pop()
+            (
+                pending.pop(tracking.is_some()),
+                std::mem::take(&mut pending.invalidate),
+            )
         };
+        // 释放旧预测时不占用鼠标或触控板输入队列的锁。
+        if invalidate {
+            plans.clear();
+        }
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -348,11 +426,12 @@ fn run() {
                 preview = None;
             }
             match event {
+                Some(Input::Refresh(spaces)) => prepare(&orders, &mut plans, spaces),
                 Some(Input::Drag(route, progress)) => {
                     last = Instant::now();
                     if tracking != Some(route) {
                         drop(preview.take());
-                        preview = Preview::begin(&mut orders, route);
+                        preview = Preview::begin(&mut orders, &mut plans, route);
                         tracking = Some(route);
                     }
                     if let Some(p) = preview.as_mut() {
@@ -363,16 +442,20 @@ fn run() {
                     // 快划可能在首帧显示前就已松手，仍按原来的完整动画切换。
                     if tracking != Some(route) {
                         drop(preview.take());
-                        preview = Preview::begin(&mut orders, route);
+                        preview = Preview::begin(&mut orders, &mut plans, route);
                     }
                     if let Some(p) = preview.take() {
-                        p.finish(&mut orders, true);
+                        p.finish(&mut orders, &mut plans, true);
                     }
+                    QUEUE.0.lock().unwrap().refresh.get_or_insert(route.spaces);
                     tracking = None;
                 }
                 Some(Input::Cancel(source)) if tracking.is_some_and(|r| r.source == source) => {
                     if let Some(p) = preview.take() {
-                        p.finish(&mut orders, false);
+                        p.finish(&mut orders, &mut plans, false);
+                    }
+                    if let Some(route) = tracking {
+                        QUEUE.0.lock().unwrap().refresh.get_or_insert(route.spaces);
                     }
                     tracking = None;
                 }
@@ -387,6 +470,9 @@ fn run() {
                 }) =>
                 {
                     preview = None;
+                    if let Some(route) = tracking {
+                        QUEUE.0.lock().unwrap().refresh.get_or_insert(route.spaces);
+                    }
                     tracking = None;
                 }
                 _ => {}
@@ -454,6 +540,20 @@ mod tests {
         assert_eq!(advance(0.0, 0.96, 0.5), 0.08);
     }
 
+    /// 连划已到达时先切窗；跟手期间的多次设置变动只采用最终模式。
+    #[test]
+    fn queued_swipe_precedes_idle_refresh() {
+        let mut pending = Pending::default();
+        let route = Route::new(Source::Mouse, 7, false, &GesturesCfg::default());
+        pending.push(Input::Refresh(false));
+        pending.push(Input::Release(route));
+        pending.push(Input::Refresh(true));
+        assert!(matches!(pending.pop(false), Some(Input::Release(_))));
+        assert!(pending.pop(true).is_none());
+        assert!(matches!(pending.pop(false), Some(Input::Refresh(true))));
+        assert!(pending.pop(false).is_none());
+    }
+
     #[test]
     fn latest_motion_is_bounded_and_release_survives_next_drag() {
         let cfg = GesturesCfg::default();
@@ -462,13 +562,13 @@ mod tests {
         for i in 0..1000 {
             pending.push(Input::Drag(route, i as f32));
         }
-        assert!(matches!(pending.pop(), Some(Input::Drag(_, 999.0))));
+        assert!(matches!(pending.pop(false), Some(Input::Drag(_, 999.0))));
         pending.push(Input::Drag(route, 0.4));
         pending.push(Input::Release(route));
         assert!(pending.next_swipe());
         pending.push(Input::Drag(route, 0.2));
-        assert!(matches!(pending.pop(), Some(Input::Release(_))));
-        assert!(matches!(pending.pop(), Some(Input::Drag(_, 0.2))));
-        assert!(pending.pop().is_none());
+        assert!(matches!(pending.pop(false), Some(Input::Release(_))));
+        assert!(matches!(pending.pop(false), Some(Input::Drag(_, 0.2))));
+        assert!(pending.pop(false).is_none());
     }
 }

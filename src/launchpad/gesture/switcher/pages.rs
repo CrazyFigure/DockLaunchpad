@@ -93,6 +93,7 @@ struct Request {
     target: isize,
     screen: isize,
     expanded: bool,
+    hint: Option<Rgb>,
     reply: mpsc::Sender<(RECT, Vec<u32>)>,
 }
 // 在撤掉副本前让主线程处理前台事件并提交最新图标。超时不阻塞正常切换。
@@ -173,6 +174,7 @@ impl Bars {
     pub(super) unsafe fn request(
         mon: win32::MonitorInfo,
         target: HWND,
+        hint: Option<Rgb>,
     ) -> Option<mpsc::Receiver<BarPixels>> {
         if mon.work.top <= mon.rect.top
             || mon.work.left != mon.rect.left
@@ -186,6 +188,7 @@ impl Bars {
             target: target.0 as isize,
             screen: mon.hmonitor.0 as isize,
             expanded,
+            hint,
             reply,
         });
         if !post(RENDER_BAR) {
@@ -310,6 +313,7 @@ pub(crate) fn render(app: &mut App) {
                     .find(|item| item.0 == req.target && item.1 == window.pid)
                     .map(|item| item.2)
             })
+            .or(req.hint)
             .or_else(|| color_sync::caption_color_fallback(window.hwnd))
     } else {
         None
@@ -467,6 +471,7 @@ mod tests {
                     target: app.hwnd.0 as isize,
                     screen,
                     expanded: true,
+                    hint: Some(Rgb::new(1, 2, 3)),
                     reply,
                 });
                 render(app);
@@ -529,6 +534,7 @@ mod tests {
                 target,
                 screen,
                 expanded: true,
+                hint: Some(Rgb::new(1, 2, 3)),
                 reply,
             });
             render(app);

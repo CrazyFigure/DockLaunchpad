@@ -1,5 +1,7 @@
 //! 每块屏幕的普通窗口共享一个桌面，最大化和全屏窗口按窗口身份独立切换。
-use super::{on_screen, SwipeSeries};
+#[cfg(test)]
+use super::SwipeSeries;
+use super::{on_screen, Candidates};
 use crate::{monitor, taskbar::window_pid, win32::MonitorInfo};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -69,7 +71,11 @@ unsafe fn candidates(
         }
     }
     entries.push(("desktop".into(), DESKTOP));
-    (entries, active.unwrap_or(DESKTOP), super::foreground_visits(&items))
+    (
+        entries,
+        active.unwrap_or(DESKTOP),
+        super::foreground_visits(&items),
+    )
 }
 
 /// 切到桌面仅收起本屏铺满的窗口。自底向上处理，避免依次激活中间窗口打乱最近使用顺序。
@@ -109,20 +115,19 @@ unsafe fn show_desktop(scan: &Scan, fg: HWND) {
 }
 
 /// 选择阶段只读取窗口状态，保留桌面候选，松手确认后才允许收起窗口。
-pub(super) unsafe fn select(
-    series: &mut SwipeSeries,
-    mon: MonitorInfo,
-    fg: HWND,
-    next: bool,
-) -> Option<(HWND, HWND, Option<Scan>)> {
+pub(super) unsafe fn scan(mon: MonitorInfo, fg: HWND) -> Option<Candidates> {
     let mut scan = Scan {
         mon,
         windows: Vec::new(),
     };
     EnumWindows(Some(collect), LPARAM(&mut scan as *mut _ as isize)).ok()?;
     let (entries, active, recent) = candidates(&scan, GetAncestor(fg, GA_ROOTOWNER));
-    let target = series.select(&entries, active, &recent, next, Instant::now())?;
-    Some((active, target, (target == DESKTOP).then_some(scan)))
+    Some(Candidates {
+        apps: entries,
+        active,
+        recent,
+        desktop: Some(scan),
+    })
 }
 
 /// 仅提交时执行，回拉取消不会改变桌面或焦点。

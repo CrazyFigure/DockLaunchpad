@@ -1691,6 +1691,10 @@ impl App {
 
     /// 守护进程握手成功后才允许接管。触控板开关独立于鼠标右键。
     fn sync_touchpad(&mut self) {
+        // 启动、模式变化和显示器重建后预选相邻应用，不在主线程枚举窗口。
+        if !self.exiting && self.guard_handle.is_some() {
+            crate::launchpad::gesture::switcher::refresh(&self.config.gestures, true);
+        }
         self.touchpad.enable(self.hwnd, !self.exiting && self.guard_handle.is_some() && self.config.gestures.touchpad);
     }
 
@@ -4579,6 +4583,22 @@ impl App {
             }
             if let Some(TrayWork::Refresh { cancel, .. }) = &self.tray_work {
                 cancel.cancel();
+            }
+        }
+        // 只关心窗口身份、状态和顺序，忽略频繁的标题变化。
+        if !self.exiting && self.guard_handle.is_some() {
+            let key = |w: &monitor::WinInfo| (w.hwnd.0 as isize, w.pid, w.minimized);
+            let reordered = self.snap.windows.iter().map(key).ne(next.windows.iter().map(key));
+            if reordered || self.snap.foreground != next.foreground
+                || self.snap.maximized_windows != next.maximized_windows
+                || self.snap.fullscreen_monitors != next.fullscreen_monitors {
+                // 手势交接使目标置前，若成员不变可沿用第二步。手动切换、增删和还原都应重新计算。
+                let invalidate = !pages::active() || self.snap.windows.len() != next.windows.len()
+                    || (reordered && {
+                        let old: HashSet<_> = self.snap.windows.iter().map(key).collect();
+                        next.windows.iter().any(|w| !old.contains(&key(w)))
+                    });
+                crate::launchpad::gesture::switcher::refresh(&self.config.gestures, invalidate);
             }
         }
         self.snap = next;

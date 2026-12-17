@@ -1,8 +1,9 @@
 //! 右键横划切换应用。独立线程串行驱动 DWM，不移动真实窗口，也不阻塞鼠标回放。
 mod backdrop;
 pub(crate) mod pages;
+mod prefetch;
 mod tracking;
-pub(crate) use tracking::{cancel, drag, release, Source};
+pub(crate) use tracking::{cancel, drag, refresh, release, Source};
 mod spaces;
 
 use crate::{monitor, win32};
@@ -119,13 +120,16 @@ fn sync_members(order: &mut Vec<String>, apps: &[(String, HWND)]) {
     }
 }
 
+/// 两种切换模式共用一份本屏候选，左右预测不重复枚举系统窗口。
+struct Candidates {
+    apps: Vec<(String, HWND)>,
+    active: HWND,
+    recent: Vec<(HWND, Instant)>,
+    desktop: Option<spaces::Scan>,
+}
+
 /// 原有应用模式按可执行文件合并，每屏独立维护应用循环。
-unsafe fn select_app(
-    series: &mut SwipeSeries,
-    screen: isize,
-    owner: HWND,
-    next: bool,
-) -> Option<(HWND, HWND)> {
+unsafe fn app_candidates(screen: isize, owner: HWND) -> Option<Candidates> {
     let mut scan = Scan {
         screen,
         apps: Vec::new(),
@@ -146,8 +150,12 @@ unsafe fn select_app(
         .find(|(_, h)| *h == owner)
         .or_else(|| apps.iter().find(|(_, h)| !IsIconic(*h).as_bool()))
         .map_or(HWND::default(), |(_, h)| *h);
-    let target = series.select(apps, active, &recent, next, Instant::now())?;
-    Some((active, target))
+    Some(Candidates {
+        apps: scan.apps,
+        active,
+        recent,
+        desktop: None,
+    })
 }
 
 /// 桌面和独立窗口使用同一套焦点交接规则，避免后台切屏后焦点留在已最小化的旧窗口。
