@@ -1985,10 +1985,14 @@ impl App {
 
     /// 与显隐状态共用全屏、远控和手动开关判定，隐藏时及时归还工作区。
     fn sync_dock_work_area(&mut self, recheck: bool) {
+        // 横滑线程只读每屏的常驻策略，不从工作区尺寸猜测系统任务栏和 Dock。
+        pages::sync_fixed(self);
         for i in 0..self.docks.len() {
             // 启动台只临时遮住 Dock，保留常驻工作区，避免后台最大化窗口跳动。
             let visible = self.dock_base_state(i).0;
             self.docks[i].sync_work_area(visible, recheck);
+            let screen = self.docks[i].monitor.hmonitor.0 as isize;
+            self.docks[i].sync_corners(self.snap.maximized_on(screen));
         }
     }
 
@@ -3197,18 +3201,7 @@ impl App {
         if self.launchpad_covers_dock(i) {
             return (false, false);
         }
-        let state = self.dock_base_state(i);
-        if let Some(dock) = self.docks.get(i) {
-            // 滑过桌面时只延后智能模式的自动显示，保留底边主动唤出及原有工作区。
-            if state.0 && self.config.dock.hide_mode == "smart_maximized"
-                && !self.dock_revealed
-                && (pages::departing(dock.monitor.hmonitor.0 as isize)
-                    || (!dock.want_visible && pages::delay_dock(dock.monitor.hmonitor.0 as isize)))
-            {
-                return (false, true);
-            }
-        }
-        state
+        self.dock_base_state(i)
     }
 
     /// 按用户设置和前台窗口计算常规显隐及边缘唤起状态。
@@ -3640,8 +3633,10 @@ impl App {
         let n = self.docks.len();
         let transition = self.config.topbar.color_transition_ms;
         for i in 0..n {
-            // 连滑结束后继续计时到延迟届满，避免无后续输入时 Dock 一直隐藏。
-            animating |= pages::delay_dock(self.docks[i].monitor.hmonitor.0 as isize);
+            // 横移期间由切换线程持有像素副本，暂停原窗的纵向显隐。
+            if self.docks[i].swipe_hidden {
+                continue;
+            }
             let (want, hidden) = self.dock_state(i);
             let cfg = &self.config.dock;
             let appearance = &self.config.appearance;
@@ -3744,11 +3739,13 @@ impl App {
         }
     }
 
-    fn render_dock(&mut self, i: usize) {
+    pub(crate) fn render_dock(&mut self, i: usize) {
         let appearance_snapshot = self.config.appearance.clone();
         let is_liquid = appearance_snapshot.dock_material == "liquid_glass";
         // 首次从隐藏浮出前同步采样正后方画面（此时 Dock 尚未显示，完全无自遮挡且首帧零闪烁）
-        if !self.docks[i].window_visible
+        // 横滑时屏幕可能已覆盖旧页，预览沿用准备好的玻璃背景。
+        let sample = !self.docks[i].swipe_hidden;
+        if sample && !self.docks[i].window_visible
             && self.docks[i].want_visible
             && (self.docks[i].backdrop_dirty || (is_liquid && self.docks[i].glass_dirty))
         {
@@ -3768,7 +3765,7 @@ impl App {
             };
             self.docks[i].apply_backdrop_color(bg, &appearance_snapshot, true);
             self.docks[i].apply_glass_strip(glass, &appearance_snapshot);
-        } else if is_liquid && self.docks[i].want_visible && self.docks[i].glass_strip.is_none() {
+        } else if sample && is_liquid && self.docks[i].want_visible && self.docks[i].glass_strip.is_none() {
             // 常驻模式直接填入壁纸，临时浮出时仍需判断背后是否有应用窗口。
             if self.config.dock.hide_mode == "always"
                 || monitor::dock_backdrop_windows(self.docks[i].capsule_screen_rect()).is_empty()
@@ -7532,7 +7529,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
         }
         pages::WM_PAGES => {
-            if wparam.0 == pages::SESSION_CHANGED {
+            if wparam.0 == pages::SESSION_ENDED {
+                pages::restore_docks(app);
+            }
+            if matches!(wparam.0, pages::SESSION_CHANGED | pages::SESSION_ENDED) {
                 pages::clear_preview();
                 // 起滑前发出的采样即便在交接后才返回，也不能覆盖已经确认的颜色。
                 if pages::active() {
@@ -7548,8 +7548,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     app.refresh_tray();
                 }
             }
-            if wparam.0 == pages::DOCK_CHANGED {
-                app.ensure_frame();
+            if wparam.0 == pages::RENDER_DOCK {
+                pages::render_dock(app);
             } else if wparam.0 == pages::RENDER_BAR {
                 pages::render(app);
             } else if wparam.0 == pages::HANDOFF_BAR {
@@ -8626,6 +8626,12 @@ pub(crate) mod tests {
             assert_eq!(bar.fused_hwnd, 0);
             assert_eq!(bar.mode, crate::topbar::ColorMode::Glass);
             assert_eq!(bar.dark_text, bar.desktop_dark_text);
+            // 常驻时从最大化标题栏色直接回到真实透明层，防止仅切换文字配色。
+            crate::topbar::render::paint_immediate(
+                bar.hwnd, &mut bar, &app.config.topbar, &app.config.appearance, &app.tray_icons,
+            );
+            let bg = unsafe { *bar.target.ptr.cast::<u32>().add((bar.target.w / 2) as usize) };
+            assert!((1..80).contains(&(bg >> 24)));
             app.docks[0].set_want_visible(true);
             app.docks[0].show_t = 1.0;
             app.render_dock(0);
@@ -8637,6 +8643,33 @@ pub(crate) mod tests {
             check();
             assert_eq!(crate::win32::primary_monitor().unwrap().work, work);
             bar.destroy();
+        });
+    }
+
+    /// 切换时保留悬停状态，保证不能依赖后台取样或后续手势修复第一帧。
+    #[test]
+    fn switching_to_always_replaces_visible_app_glass_immediately() {
+        with_test_dock(|app| {
+            app.config.appearance.dock_material = "liquid_glass".into();
+            let dock = &mut app.docks[0];
+            dock.set_want_visible(true);
+            dock.window_visible = true;
+            dock.show_t = 1.0;
+            dock.hover = Some(0);
+            let old = Rgb::new(255, 0, 0);
+            dock.apply_backdrop_color(Some(old), &app.config.appearance, true);
+            let mut strip = color_sync::dock_wallpaper_glass_strip(dock.monitor.rect, dock.glass_zone_rect());
+            let expected = strip.blur_bgra.clone();
+            strip.blur_bgra.fill(0xffff0000);
+            strip.refract_bgra.fill(0xffff0000);
+            dock.apply_glass_strip(Some(strip), &app.config.appearance);
+            app.config.dock.hide_mode = "always".into();
+            dock.apply_appearance(&app.config.appearance);
+            dock.relayout(&app.config.dock, &app.config.appearance);
+            assert!(dock.glass_above_y_hint().is_none());
+            assert_eq!(dock.backdrop_rgb, None);
+            app.render_dock(0);
+            assert_eq!(app.docks[0].glass_strip.as_ref().unwrap().blur_bgra, expected);
         });
     }
 

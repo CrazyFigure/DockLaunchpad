@@ -1,6 +1,7 @@
 //! Dock 窗口管理：纯净 macOS 分层图标交互窗 + 底部边缘触发窗、
 //! 智能避让、波浪放大动画、拖放排序/取消固定/外部拖入、OLE 回收站拖放。
 
+mod corners;
 pub mod icons;
 pub mod items;
 pub mod layout;
@@ -111,6 +112,8 @@ pub struct Dock {
     pub hwnd_trigger: HWND,
     /// Explorer 分配的底边区域，注销或重启后清空。
     pub(crate) reserved_bottom: Option<RECT>,
+    // 常驻模式的应用圆角与本屏工作区一起释放。
+    corners: corners::Corners,
     pub monitor: MonitorInfo,
     pub dpi: u32,
     pub target: DibTarget,
@@ -129,6 +132,8 @@ pub struct Dock {
     pub win_rect: RECT,
     pub win_size: (i32, i32),
     pub window_visible: bool,
+    /// 非常驻横滑由独立的分层窗口显示，原窗口只绘制缓冲。
+    pub swipe_hidden: bool,
     pub trigger_visible: bool,
     pub dirty: bool,
     pub show_t: f32,
@@ -257,6 +262,7 @@ impl Dock {
                 hwnd_overlay: overlay,
                 hwnd_trigger: trigger,
                 reserved_bottom: None,
+                corners: Default::default(),
                 dpi: monitor.dpi,
                 monitor,
                 target: DibTarget::default(),
@@ -275,6 +281,7 @@ impl Dock {
                 win_rect: RECT::default(),
                 win_size: (0, 0),
                 window_visible: false,
+                swipe_hidden: false,
                 trigger_visible: false,
                 dirty: true,
                 show_t: 0.0,
@@ -320,6 +327,7 @@ impl Dock {
     }
 
     pub fn apply_appearance(&mut self, appearance: &Appearance) {
+        self.corners.invalidate();
         self.glass_band = None;
         self.apply_backdrop_color(self.backdrop_rgb, appearance, true);
         self.backdrop_dirty = true;
@@ -630,6 +638,14 @@ impl Dock {
         self.trigger_edge_px = cfg.trigger_edge_px.clamp(1, 12);
         self.magnify_scale = if cfg.magnify_enabled { cfg.magnify_scale } else { 1.0 };
         self.magnify_range = cfg.magnify_range;
+        // 常驻与临时浮出的背景来源不同。切换时不能让上一模式的应用截图跨帧复用，
+        // 即使胶囊尺寸不变、鼠标仍悬停，也要让下一次绘制直接取新来源。
+        if (self.hide_mode == "always") != (cfg.hide_mode == "always") {
+            self.glass_strip = None;
+            self.apply_backdrop_color(None, appearance, true);
+            self.backdrop_dirty = true;
+            self.glass_dirty = appearance.dock_material == "liquid_glass";
+        }
         self.hide_mode = cfg.hide_mode.clone();
         let n = self.entry_count();
         self.scales.resize(n.max(self.scales.len()), 1.0);
@@ -1691,7 +1707,7 @@ mod tests {
     #[test]
     fn visible_glass_reuses_static_source_and_rejects_stale_samples() {
         let mon = crate::win32::primary_monitor().expect("需要主显示器");
-        let appearance = Appearance::default();
+        let appearance = Appearance { dock_material: "liquid_glass".into(), ..Default::default() };
         let mut dock = Dock::new(std::ptr::null_mut(), mon, &DockCfg::default(), &appearance).unwrap();
         dock.want_visible = true;
         dock.window_visible = true;

@@ -310,9 +310,16 @@ impl TopBar {
         }
     }
 
-    fn setup_dwm(&mut self, _appearance: &Appearance) {
+    fn setup_dwm(&mut self, appearance: &Appearance) {
         use windows::Win32::Graphics::Dwm::*;
         unsafe {
+            // 整个透明材质期间沿用同一分层窗口，最大化取色只改变像素，不反复切换窗口样式。
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let layered = WS_EX_LAYERED.0 as isize;
+            let next = if appearance.dock_material == "transparent" { style | layered } else { style & !layered };
+            if next != style {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
+            }
             let dark: u32 = if self.desktop_dark_text { 0 } else { 1 };
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const u32 as *const _, 4);
             let bt = DWMSBT_NONE.0;

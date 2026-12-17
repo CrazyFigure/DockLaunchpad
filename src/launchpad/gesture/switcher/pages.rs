@@ -16,70 +16,50 @@ pub(crate) const WM_PAGES: u32 = WM_APP + 107;
 pub(crate) const SESSION_CHANGED: usize = 0;
 pub(crate) const RENDER_BAR: usize = 1;
 pub(crate) const HANDOFF_BAR: usize = 2;
-pub(crate) const DOCK_CHANGED: usize = 3;
-static DEPARTING: AtomicIsize = AtomicIsize::new(0);
+pub(crate) const RENDER_DOCK: usize = 3;
+// 单独的结束消息保证连划时上一页在下一次绘制请求之前交还真实窗口。
+pub(crate) const SESSION_ENDED: usize = 4;
+#[path = "dock_page.rs"]
+mod dock_page;
+pub(super) use dock_page::DockPage;
+pub(crate) use dock_page::{render_dock, restore_docks};
+
+// 工作区来自 Explorer，无法据此区分系统任务栏和常驻 Dock。
+static FIXED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+pub(crate) fn sync_fixed(app: &App) {
+    let mut fixed = FIXED.lock().unwrap();
+    fixed.clear();
+    if app.config.dock.enabled && app.config.dock.hide_mode == "always" {
+        fixed.extend(app.docks.iter().map(|d| d.monitor.hmonitor.0 as isize));
+    }
+}
+
+pub(super) fn fixed(screen: isize) -> bool {
+    FIXED.lock().unwrap().contains(&screen)
+}
+
 static ACTIVE: AtomicIsize = AtomicIsize::new(0);
-static DESKTOP: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 
 /// 手势串行执行。守卫涵盖取消、焦点丢失、超时和正常结束。
-pub(super) struct Session(isize);
+pub(super) struct Session;
 
 impl Session {
     pub(super) fn begin(screen: isize) -> Self {
-        // 已经过期的桌面等待不能因下一次无关手势重新生效。
-        let _ = delay_dock(screen);
         ACTIVE.store(screen, Ordering::Release);
         post(SESSION_CHANGED);
-        Self(screen)
-    }
-
-    /// 收起最大化窗口前先阻止智能 Dock 立即弹出。
-    pub(super) fn desktop(&self) {
-        *DESKTOP.lock().unwrap() = Some((self.0, Instant::now()));
+        Self
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // 把间隔从末帧开始算；下一次手势已接上时继续等待。
-        if let Some((screen, until)) = DESKTOP.lock().unwrap().as_mut() {
-            if *screen == self.0 {
-                *until = Instant::now() + Duration::from_millis(220);
-            }
-        }
-        DEPARTING.store(0, Ordering::Release);
         ACTIVE.store(0, Ordering::Release);
-        post(SESSION_CHANGED);
+        post(SESSION_ENDED);
     }
-}
-
-/// 桌面已定格，智能 Dock 可立即开始下沉，取消时由现有显隐动画反向恢复。
-pub(super) fn depart(screen: isize) {
-    DEPARTING.store(screen, Ordering::Release);
-    post(DOCK_CHANGED);
-}
-pub(crate) fn departing(screen: isize) -> bool {
-    screen != 0 && DEPARTING.load(Ordering::Acquire) == screen
 }
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
-}
-
-/// 只推迟当前屏的自动出现，主动触边仍走正常唤出逻辑。
-pub(crate) fn delay_dock(screen: isize) -> bool {
-    let mut desktop = DESKTOP.lock().unwrap();
-    let Some((id, until)) = *desktop else {
-        return false;
-    };
-    if id != screen {
-        return false;
-    }
-    if ACTIVE.load(Ordering::Acquire) == screen || Instant::now() < until {
-        return true;
-    }
-    *desktop = None;
-    false
 }
 
 fn post(id: usize) -> bool {
@@ -104,6 +84,28 @@ struct Handoff {
 }
 static HANDOFF: Mutex<Option<Handoff>> = Mutex::new(None);
 
+/// 横滑副本使用不透明位图。透明玻璃在副本中先与本屏桌面合成，避免透出原位的菜单文字。
+fn bar_pixels(bar: &crate::topbar::TopBar, appearance: &crate::config::Appearance) -> Vec<u32> {
+    let target = &bar.target;
+    if target.ptr.is_null() || target.w <= 0 || target.h <= 0 {
+        return Vec::new();
+    }
+    let mut data = unsafe {
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+        std::slice::from_raw_parts(target.ptr.cast::<u32>(), (target.w * target.h) as usize).to_vec()
+    };
+    if appearance.dock_material == "transparent" && bar.mode == ColorMode::Glass {
+        for (pixel, bg) in data.iter_mut().zip(&bar.desktop_bgra) {
+            let inv = 255 - (*pixel >> 24);
+            let channel = |shift: u32| {
+                ((*pixel >> shift) & 255) + (((bg >> shift) & 255) * inv + 127) / 255
+            };
+            *pixel = 0xff000000 | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        }
+    }
+    data
+}
+
 pub(super) fn handoff(desktop: bool) -> Option<BarPixels> {
     let (tx, rx) = mpsc::channel();
     *HANDOFF.lock().unwrap() = Some(Handoff { desktop, done: tx });
@@ -120,7 +122,8 @@ pub(crate) fn repaint(app: &mut App) {
         return;
     };
     let screen = ACTIVE.load(Ordering::Acquire);
-    if app.snap.foreground != unsafe { GetForegroundWindow() }.0 as isize {
+    // 最小化后前台句柄可能尚未改变，桌面交接也要刷新最大化状态。
+    if desktop || app.snap.foreground != unsafe { GetForegroundWindow() }.0 as isize {
         app.on_monitor_event();
     }
     let frame = app
@@ -135,7 +138,7 @@ pub(crate) fn repaint(app: &mut App) {
                 &app.config.appearance,
                 &app.tray_icons,
             );
-            if !desktop {
+            if !desktop || fixed(screen) {
                 return None;
             }
             // 桌面顶栏从主线程已绘制的缓冲读取，无需穿透整屏遮罩。
@@ -147,17 +150,7 @@ pub(crate) fn repaint(app: &mut App) {
             {
                 return None;
             }
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-                Some((
-                    area,
-                    std::slice::from_raw_parts(
-                        target.ptr.cast::<u32>(),
-                        (target.w * target.h) as usize,
-                    )
-                    .to_vec(),
-                ))
-            }
+            Some((area, bar_pixels(bar, &app.config.appearance)))
         });
     let _ = done.send(frame);
 }
@@ -176,7 +169,8 @@ impl Bars {
         target: HWND,
         hint: Option<Rgb>,
     ) -> Option<mpsc::Receiver<BarPixels>> {
-        if mon.work.top <= mon.rect.top
+        if fixed(mon.hmonitor.0 as isize)
+            || mon.work.top <= mon.rect.top
             || mon.work.left != mon.rect.left
             || mon.work.right != mon.rect.right
         {
@@ -198,9 +192,9 @@ impl Bars {
         Some(rx)
     }
 
-    /// 缩略图就绪后最多再等约一个 60Hz 刷新周期，主线程繁忙时优先让应用起滑。
+    /// 给主线程留出两帧绘制托盘图标的时间，超时后仍可切换应用。
     pub(super) unsafe fn receive(rx: mpsc::Receiver<BarPixels>) -> Option<Self> {
-        let result = rx.recv_timeout(Duration::from_millis(16));
+        let result = rx.recv_timeout(Duration::from_millis(32));
         REQUEST.lock().unwrap().take();
         let (area, pixels) = result.ok()?;
         Some(Self {
@@ -347,10 +341,7 @@ pub(crate) fn render(app: &mut App) {
     bar.layout(cfg);
     let data =
         crate::topbar::render::render_buffer(bar, cfg, &app.config.appearance, &app.tray_icons)
-            .map(|(_, w, h)| unsafe {
-                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
-                std::slice::from_raw_parts(bar.target.ptr.cast::<u32>(), (w * h) as usize).to_vec()
-            });
+            .map(|_| bar_pixels(bar, &app.config.appearance));
     (
         bar.active_app,
         bar.hits,
@@ -403,6 +394,8 @@ mod tests {
             assert!(is_swipe_input(17, 45));
             assert!(!is_swipe_input(17, 46));
             assert!(!is_swipe_input(18, 45));
+            // 先校验磨砂壁纸副本，再切到透明玻璃校验预乘合成。
+            app.config.appearance.dock_material = "classic".into();
             app.config.topbar.adaptive_maximized_color = true;
             let target = app.hwnd.0 as isize;
             let caption = Rgb::new(45, 50, 65);
@@ -546,6 +539,16 @@ mod tests {
             let center = (bar.height / 2 * mon.width() + mon.width() / 2) as usize;
             assert_eq!(pixels[center], bar.desktop_bgra[center]);
             assert_eq!(preview_color(screen, target), None);
+            // 横滑副本需要实底以遮住旧文字，不能破坏原窗口的透明通道。
+            app.config.appearance.dock_material = "transparent".into();
+            let bar = &mut app.topbars[0];
+            bar.set_fused_target(None, bar.desktop_base, true);
+            crate::topbar::render::render_buffer(
+                bar, &app.config.topbar, &app.config.appearance, &app.tray_icons,
+            ).unwrap();
+            let copy = bar_pixels(bar, &app.config.appearance);
+            assert!(copy.iter().all(|p| p >> 24 == 255));
+            assert!((1..80).contains(&(*bar.target.ptr.cast::<u32>().add(center) >> 24)));
             // 隐藏顶栏时请求必须立即返回，不能复用上次目标的条带。
             app.topbars[0].visible = false;
             let (reply, rx) = mpsc::channel();
@@ -562,49 +565,22 @@ mod tests {
         });
     }
 
-    /// 模拟到达桌面后紧接下一划，检查计时、跨屏隔离、手动唤出和常驻模式。
+    /// 常驻模式从源头跳过顶栏副本，其他模式仍允许整页切换。
     #[test]
     #[ignore]
-    fn native_desktop_dock_delay() {
+    fn native_fixed_swipe_policy() {
         crate::app::tests::with_test_dock(|app| {
-            let screen = app.docks[0].monitor.hmonitor.0 as isize;
-            // 已显示的智能 Dock 在离开桌面时就开始下沉，回拉后立即恢复。
-            app.config.dock.hide_mode = "smart_maximized".into();
-            app.docks[0].want_visible = true;
-            app.dock_revealed = false;
-            let leaving = Session::begin(screen);
-            depart(screen);
-            assert_eq!(app.dock_state(0), (false, true));
-            assert!(!departing(screen + 1));
-            app.config.dock.hide_mode = "always".into();
-            assert_eq!(app.dock_state(0), (true, false));
-            app.config.dock.hide_mode = "smart_maximized".into();
-            drop(leaving);
-            assert_eq!(app.dock_state(0), (true, false));
-            app.docks[0].want_visible = false;
-            app.dock_revealed = false;
-            app.config.dock.hide_mode = "smart_maximized".into();
-            assert_eq!(app.dock_state(0), (true, false));
-            let session = Session::begin(screen);
-            session.desktop();
-            assert_eq!(app.dock_state(0), (false, true));
-            assert!(!delay_dock(screen + 1));
-            drop(session);
-            assert_eq!(app.dock_state(0), (false, true));
-            let next = Session::begin(screen);
-            std::thread::sleep(Duration::from_millis(240));
-            assert_eq!(app.dock_state(0), (false, true));
-            app.dock_revealed = true;
-            assert_eq!(app.dock_state(0), (true, false));
-            app.dock_revealed = false;
-            app.config.dock.hide_mode = "always".into();
-            assert_eq!(app.dock_state(0), (true, false));
-            app.config.dock.hide_mode = "auto".into();
-            assert_eq!(app.dock_state(0), (false, true));
-            app.config.dock.hide_mode = "smart_maximized".into();
-            drop(next);
-            std::thread::sleep(Duration::from_millis(250));
-            assert_eq!(app.dock_state(0), (true, false));
+            let mon = app.docks[0].monitor;
+            let screen = mon.hmonitor.0 as isize;
+            for mode in ["always", "smart_maximized", "auto"] {
+                app.config.dock.hide_mode = mode.into();
+                sync_fixed(app);
+                assert_eq!(fixed(screen), mode == "always");
+                assert!(!fixed(screen + 1));
+                if fixed(screen) {
+                    assert!(unsafe { Bars::request(mon, app.hwnd, None) }.is_none());
+                }
+            }
         });
     }
 }

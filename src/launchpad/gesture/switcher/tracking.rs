@@ -208,7 +208,7 @@ struct Preview {
     speed: f32,
     last_frame: Option<Instant>,
     // 所有画面释放后才恢复后台采样。
-    session: pages::Session,
+    _session: pages::Session,
 }
 
 impl Preview {
@@ -272,11 +272,19 @@ impl Preview {
                 if spaces && active.is_invalid() {
                     slide.prepare_desktop(*mon);
                 }
+                // 常驻模式只平移工作区内的缩略图，其他模式按目标页显隐合成 Dock。
+                if !pages::fixed(screen) {
+                    slide.dock = pages::DockPage::request(
+                        *mon,
+                        !spaces::expanded(target, *mon),
+                        slide.desktop.is_some(),
+                    );
+                }
                 slide
             })
         };
         Some(Self {
-            session,
+            _session: session,
             route,
             fg,
             target,
@@ -349,7 +357,6 @@ impl Preview {
             return;
         }
         if let Some(scan) = self.desktop {
-            self.session.desktop();
             spaces::commit_desktop(scan, self.fg, left);
         } else {
             if !(if spaces {
@@ -388,7 +395,10 @@ impl Preview {
             if !handoff::wait(target, self.fg, screen, restoring, next_swipe) {
                 return;
             }
-            if has_bar && crate::dock::items::window_is_active(target, GetForegroundWindow()) {
+            // 常驻模式没有顶栏副本，焦点交接仍需在原位置刷新应用名。
+            if (has_bar || pages::fixed(screen) || self.slide.as_ref().is_some_and(|s| s.dock.is_some()))
+                && crate::dock::items::window_is_active(target, GetForegroundWindow())
+            {
                 let _ = pages::handoff(false);
                 let _ = DwmFlush();
             }

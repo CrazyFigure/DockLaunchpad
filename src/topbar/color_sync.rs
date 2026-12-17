@@ -109,7 +109,7 @@ fn dib_section(w: i32, h: i32) -> Option<(HDC, HBITMAP, HGDIOBJ, *mut std::ffi::
 }
 
 /// 判断屏幕坐标点是否直接落在目标最大化窗口及其子控件上，自动剔除菜单/浮窗/气泡等顶层遮挡。
-unsafe fn point_belongs_to_window(hwnd: HWND, screen_x: i32, screen_y: i32) -> bool {
+pub(crate) unsafe fn point_belongs_to_window(hwnd: HWND, screen_x: i32, screen_y: i32) -> bool {
     if hwnd.0.is_null() {
         return true;
     }
@@ -1780,6 +1780,25 @@ fn make_wallpaper_layout(
         orig_w: orig_w as f32,
         orig_h: orig_h as f32,
         pos,
+    }
+}
+
+/// 为四角共用一次壁纸解码，按本屏实际铺设方式采色，纯色桌面直接使用系统底色。
+pub(crate) fn corner_sampler(mon: RECT) -> impl Fn(i32, i32) -> Rgb {
+    let (path, position, bg) = query_monitor_wallpaper(mon);
+    let desktop = virtual_desktop_rect(mon);
+    let image = decode_scaled_wallpaper(&path, 512).map(|img| {
+        let layout = make_wallpaper_layout(mon, desktop, img.2, img.3, position);
+        (img, layout)
+    });
+    move |x, y| {
+        let Some((img, layout)) = &image else { return bg };
+        let Some((u, v)) = map_monitor_strip_uv(
+            (x - mon.left) as f32 + 0.5, (y - mon.top) as f32 + 0.5, layout,
+        ) else { return bg };
+        let [r, g, b] = sample_decoded_wallpaper_lin(img, u, v)
+            .map(|c| (linear_to_srgb(c) * 255.0).round() as u8);
+        Rgb::new(r, g, b)
     }
 }
 

@@ -453,6 +453,10 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
 
 /// 使用平滑起停曲线一起移动图标、玻璃和阴影，裁掉屏幕底部以外的部分，避免越到下方副屏。
 fn present(dock: &mut Dock, dc: HDC) {
+    // 横滑预览只需要原始预乘像素，不能同时在原位显示第二个 Dock。
+    if dock.swipe_hidden {
+        return;
+    }
     let (w, h) = dock.win_size;
     let t = dock.show_t;
     let alpha = t * t * (3.0 - 2.0 * t);

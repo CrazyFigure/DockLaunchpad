@@ -1,4 +1,4 @@
-//! 顶部栏渲染（毛玻璃态 / 最大化纯色融合态），GDI 双缓冲到 DIB 后 BitBlt。
+//! 顶部栏共用预乘 DIB，透明玻璃按像素合成，其他材质通过 GDI 双缓冲显示。
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -26,7 +26,17 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
     let text_dim: Rgba = if bar.dark_text { rgb(0x3A3A3C, 1.0) } else { rgb(0xD1D1D6, 1.0) };
 
     let has_strip = bar.desktop_w == w && bar.desktop_h == h && bar.desktop_bgra.len() == (w as usize).saturating_mul(h as usize);
-    if bar.mode == ColorMode::Fused {
+    let transparent = appearance.dock_material == "transparent";
+    let from_glass = bar.fused_from_desktop && bar.fused_t < 1.0;
+    if transparent && (bar.mode == ColorMode::Glass || from_glass) {
+        // 与 Dock 一样透出实时桌面。转入最大化时逐渐覆盖标题栏色，避免先闪回磨砂壁纸。
+        let bounds = RECT { left: 0, top: 0, right: w, bottom: h };
+        sf.fill_rect(&bounds, transparent_glass_tint(!bar.desktop_dark_text, appearance.opacity));
+        if from_glass {
+            let c = bar.fused_to;
+            sf.fill_rect(&bounds, (c.r as f32 / 255., c.g as f32 / 255., c.b as f32 / 255., bar.fused_t));
+        }
+    } else if bar.mode == ColorMode::Fused {
         if bar.fused_from_desktop && bar.fused_t < 1.0 && has_strip {
             sf.blit_lerped_bgra(w, h, &bar.desktop_bgra, (bar.fused_to.r, bar.fused_to.g, bar.fused_to.b), bar.fused_t);
         } else {
@@ -102,7 +112,7 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
     }
 
     // 左侧：单色徽标 + 前台应用名 + 文件/窗口/前往 菜单；右侧：托盘收纳/状态图标/时钟
-    let text_shadow = false;
+    let text_shadow = transparent && bar.mode == ColorMode::Glass && !bar.dark_text;
     let popover_progress = bar.popover.as_ref().map(|p| p.visual_progress()).unwrap_or(0.0);
     let app_icons = crate::app::app_icon_cache();
     for (r, hit) in bar.hits.iter() {
@@ -231,6 +241,23 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
     Some((dc, w, h))
 }
 
+/// 顶栏背景半透明，菜单、文字和托盘图标保留各自的 Alpha 与命中区域。
+unsafe fn present(hwnd: HWND, dest: HDC, dc: HDC, w: i32, h: i32, appearance: &Appearance) {
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+    use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+    if appearance.dock_material == "transparent" {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default()
+        };
+        let _ = UpdateLayeredWindow(hwnd, None, None, Some(&SIZE { cx: w, cy: h }),
+            dc, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+    } else {
+        let _ = BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    }
+}
+
 pub fn paint(hwnd: HWND, bar: &mut TopBar, cfg: &TopbarCfg, appearance: &Appearance, tray_icons: &TrayIconCache) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -239,7 +266,7 @@ pub fn paint(hwnd: HWND, bar: &mut TopBar, cfg: &TopbarCfg, appearance: &Appeara
     }
     if let Some((dc, w, h)) = render_buffer(bar, cfg, appearance, tray_icons) {
         unsafe {
-            let _ = BitBlt(hdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            present(hwnd, hdc, dc, w, h, appearance);
         }
     }
     unsafe {
@@ -253,10 +280,80 @@ pub fn paint_immediate(hwnd: HWND, bar: &mut TopBar, cfg: &TopbarCfg, appearance
         unsafe {
             let wdc = GetDC(hwnd);
             if !wdc.is_invalid() {
-                let _ = BitBlt(wdc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+                present(hwnd, wdc, dc, w, h, appearance);
                 let _ = ReleaseDC(hwnd, wdc);
                 let _ = ValidateRect(hwnd, None);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topbar::color_sync::Rgb;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::Graphics::Gdi::GetPixel;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    /// 真实分层窗口下切换黑白底窗，验证桌面玻璃实时透出、最大化融合与切回原材质。
+    #[test]
+    #[ignore = "需交互桌面，短暂覆盖顶部栏"]
+    fn native_transparent_topbar() {
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        let mon = crate::win32::primary_monitor().unwrap();
+        let cfg = TopbarCfg::default();
+        let mut appearance = Appearance { dock_material: "classic".into(), ..Default::default() };
+        let icons = TrayIconCache::default();
+        unsafe {
+            let make = |style| CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("Static"), None, WS_POPUP | WS_VISIBLE | WINDOW_STYLE(style),
+                mon.rect.left, mon.rect.top, mon.width(), 180, None, None,
+                crate::win32::hinstance(), None,
+            ).unwrap();
+            let black = make(4);
+            let white = make(6);
+            let mut bar = TopBar::new(std::ptr::null_mut(), mon, &cfg, &appearance).unwrap();
+            appearance = Appearance::default();
+            bar.apply_config(&cfg, &appearance);
+            bar.layout(&cfg);
+            let _ = ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE);
+            let read = || {
+                for _ in 0..4 { DwmFlush().unwrap(); }
+                let dc = GetDC(None);
+                let c = GetPixel(dc, mon.rect.left + mon.width()/2, mon.rect.top + 4).0;
+                ReleaseDC(None, dc);
+                c
+            };
+            paint_immediate(bar.hwnd, &mut bar, &cfg, &appearance, &icons);
+            let light = read();
+            let _ = ShowWindow(white, SW_HIDE);
+            let dark = read();
+            // 背景保持命中，点击不能穿透到桌面。
+            let hit = WindowFromPoint(windows::Win32::Foundation::POINT {
+                x: mon.rect.left + mon.width() / 2, y: mon.rect.top + 4,
+            }) == bar.hwnd;
+            bar.set_fused_target(Some(Rgb::new(42, 42, 42)), bar.desktop_base, true);
+            paint(bar.hwnd, &mut bar, &cfg, &appearance, &icons);
+            let fused = read();
+            bar.set_fused_target(None, bar.desktop_base, true);
+            paint_immediate(bar.hwnd, &mut bar, &cfg, &appearance, &icons);
+            let restored = read();
+            appearance.dock_material = "classic".into();
+            bar.apply_config(&cfg, &appearance);
+            paint_immediate(bar.hwnd, &mut bar, &cfg, &appearance, &icons);
+            let classic = read();
+            let layered = GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize;
+            bar.destroy();
+            DestroyWindow(white).unwrap();
+            DestroyWindow(black).unwrap();
+            eprintln!("白底 {light:x} 深底 {dark:x} 融合 {fused:x} 恢复 {restored:x} 磨砂 {classic:x}");
+            assert!(hit);
+            assert!(light != 0xffffff && light != dark);
+            assert_eq!(fused, 0x2a2a2a);
+            assert_eq!(restored, dark);
+            assert_eq!(layered, 0);
         }
     }
 }

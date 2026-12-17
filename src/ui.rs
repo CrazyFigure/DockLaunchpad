@@ -39,6 +39,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub type Rgba = (f32, f32, f32, f32);
 
+/// 透明玻璃共用烟灰与浅银底色，默认不透明度下保留约八成真实背景。
+pub fn transparent_glass_tint(dark: bool, opacity: f32) -> Rgba {
+    let op = opacity.clamp(0.2, 1.0);
+    if dark { (0.23, 0.24, 0.29, op * 0.27) } else { (0.92, 0.94, 1.0, op * 0.23) }
+}
+
 /// RGB u32 颜色常量辅助构造（alpha 0..1）。
 #[inline]
 pub const fn rgb(hex: u32, a: f32) -> Rgba {
@@ -861,9 +867,7 @@ impl Surface {
         let s = scale.max(0.75);
         let pad = (5.0 * s).ceil() as i32;
         let (x0, y0, x1, y1) = self.clamp_bounds(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad);
-        // 薄烟灰与浅银底色共用细亮边。默认透明度下保留约八成背景。
-        let tint = if dark { (0.23, 0.24, 0.29) } else { (0.92, 0.94, 1.0) };
-        let alpha = opacity.clamp(0.2, 1.0) * if dark { 0.27 } else { 0.23 };
+        let tint = transparent_glass_tint(dark, opacity);
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             // 上下沿比两侧更亮，避免整圈白色描边。
@@ -881,7 +885,7 @@ impl Surface {
                 let rim = (d + 0.72 * s + 0.5).clamp(0.0, 1.0);
                 let glow = (1.0 + d / (4.0 * s)).max(0.0);
                 let light = shine * (rim + 0.18 * glow * glow) * coverage;
-                self.blend(x, y, (tint.0, tint.1, tint.2, alpha * coverage));
+                self.blend(x, y, (tint.0, tint.1, tint.2, tint.3 * coverage));
                 if light > 0.0 {
                     self.blend(x, y, (1.0, 1.0, 1.0, light));
                 }

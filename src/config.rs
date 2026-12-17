@@ -661,6 +661,9 @@ pub struct Appearance {
     pub theme: String,
     /// liquid_glass | classic | transparent
     pub dock_material: String,
+    /// 旧配置缺少此标记，首次升级统一切到透明玻璃，之后保留手动选择。
+    #[serde(default)]
+    pub transparent_glass_migrated: bool,
     pub opacity: f32,
     pub dock_corner_radius_dp: i32,
     /// macos | none
@@ -674,7 +677,8 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             theme: "system".into(),
-            dock_material: "liquid_glass".into(),
+            dock_material: "transparent".into(),
+            transparent_glass_migrated: true,
             opacity: 0.78,
             dock_corner_radius_dp: 15,
             icon_roundness: "macos".into(),
@@ -689,8 +693,11 @@ impl Appearance {
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();
         }
-        if !matches!(self.dock_material.as_str(), "liquid_glass" | "classic" | "transparent") {
-            self.dock_material = "liquid_glass".into();
+        if !self.transparent_glass_migrated
+            || !matches!(self.dock_material.as_str(), "liquid_glass" | "classic" | "transparent")
+        {
+            self.dock_material = "transparent".into();
+            self.transparent_glass_migrated = true;
         }
         if !self.opacity.is_finite() {
             self.opacity = 0.78;
@@ -993,9 +1000,10 @@ impl Store {
         let p = self.config_path();
         // 仅在主配置读取成功时写回迁移结果，避免损坏的主文件覆盖有效备份。
         if let Some(config) = read_json::<Config>(&p, "配置") {
-            let reset_delays = !config.dock.delay_defaults_migrated;
+            let needs_migration = !config.dock.delay_defaults_migrated
+                || !config.appearance.transparent_glass_migrated;
             let config = config.normalized();
-            if reset_delays {
+            if needs_migration {
                 let _ = self.save_config(&config);
             }
             return config;
@@ -1075,7 +1083,7 @@ mod tests {
         assert!(c.dock.show_window_preview);
         assert!(c.topbar.has_status("brightness"));
         assert!(!c.general.startup_initialized);
-        assert_eq!(c.appearance.dock_material, "liquid_glass");
+        assert_eq!(c.appearance.dock_material, "transparent");
         assert_eq!(c.dock.show_delay_ms, DEFAULT_SHOW_DELAY_MS);
         assert_eq!(c.dock.bottom_offset_dp, DEFAULT_BOTTOM_OFFSET_DP);
         assert_eq!(c.launchpad.icon_size_dp, 56);
@@ -1083,6 +1091,36 @@ mod tests {
         assert_eq!(c.launchpad.grid_cols, 10);
         assert_eq!(c.gestures.threshold, 50);
         assert_eq!(c.schema_version, SCHEMA_VERSION);
+    }
+
+    /// 覆盖旧版本所有材质和已完成其他迁移的配置，确认首次落盘后不再重置。
+    #[test]
+    fn upgrade_selects_transparent_glass_once() {
+        for old in ["liquid_glass", "classic", "transparent", "unknown"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().to_path_buf());
+            let path = store.config_path();
+            let previous = serde_json::json!({
+                "dock": {"delay_defaults_migrated": true, "hide_mode": "always"},
+                "appearance": {"dock_material": old, "theme": "dark", "opacity": 0.55}
+            });
+            std::fs::write(&path, previous.to_string()).unwrap();
+            let mut cfg = store.load_config();
+            assert_eq!(cfg.appearance.dock_material, "transparent");
+            assert_eq!(cfg.appearance.theme, "dark");
+            assert_eq!(cfg.appearance.opacity, 0.55);
+            assert_eq!(cfg.dock.hide_mode, "always");
+            let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(saved.appearance.transparent_glass_migrated);
+            assert_eq!(saved.appearance.dock_material, "transparent");
+            assert_eq!(std::fs::read_to_string(bak_of(&path)).unwrap(), previous.to_string());
+
+            for selected in ["classic", "liquid_glass"] {
+                cfg.appearance.dock_material = selected.into();
+                assert!(store.save_config(&cfg));
+                assert_eq!(store.load_config().appearance.dock_material, selected);
+            }
+        }
     }
 
     #[test]

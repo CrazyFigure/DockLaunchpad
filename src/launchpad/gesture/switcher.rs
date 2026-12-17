@@ -188,6 +188,7 @@ struct Slide {
     // 桌面没有独立的应用句柄，从桌面出发时用整页副本承载普通窗口和图标。
     desktop: Option<backdrop::Backdrop>,
     bars: Option<pages::Bars>,
+    dock: Option<pages::DockPage>,
     area: RECT,
     shade: Option<Host>,
     incoming: Layer,
@@ -424,6 +425,7 @@ impl Slide {
         Some(Self {
             desktop: None,
             bars: None,
+            dock: None,
             host,
             area,
             shade,
@@ -440,9 +442,6 @@ impl Slide {
             self.area.top
         };
         self.desktop = backdrop::Backdrop::read(RECT { top, ..self.area });
-        if self.desktop.is_some() {
-            pages::depart(mon.hmonitor.0 as isize);
-        }
     }
 
     /// 跟手和松手动画共用相同的两页坐标，进度为零时原窗口完全可见。
@@ -495,7 +494,8 @@ impl Slide {
         if !IsWindowVisible(self.host.0).as_bool() {
             let _ = ShowWindow(self.host.0, SW_SHOWNOACTIVATE);
         }
-        true
+        // 在应用宿主之后提交透明托盘，浮窗预览也沿用整页位移。
+        self.dock.as_ref().is_none_or(|dock| dock.present(page_in, page_out))
     }
 
     /// 直接从最后一帧完成或回弹，不重新播放整段动画。
@@ -1177,7 +1177,7 @@ mod tests {
                     assert!(frame.recordable());
                 }
                 frame.present(0).unwrap();
-                frame.reveal_desktop(dx < 0, None);
+                frame.reveal_desktop(dx < 0, None, None);
                 for _ in 0..3 {
                     DwmFlush().unwrap();
                 }

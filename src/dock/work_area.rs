@@ -25,6 +25,7 @@ impl Dock {
             || top <= screen.top
             || top >= screen.bottom
         {
+            self.corners = Default::default();
             if self.reserved_bottom.take().is_some() {
                 unsafe {
                     SHAppBarMessage(ABM_REMOVE, &mut data);

@@ -135,16 +135,28 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
     let mon = scan.mon;
     if GetForegroundWindow() == fg {
         // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
-        // 包含顶部菜单栏，底部常驻 Dock 和系统任务栏留在各自的保留区。
+        // 常驻模式只截取中间工作区，其他模式让顶栏随旧页一起滑出。
         let owner = GetAncestor(fg, GA_ROOTOWNER);
         let source = scan.windows.contains(&(owner, true)).then_some(owner);
         let frame = super::backdrop::Backdrop::capture_app(
             windows::Win32::Foundation::RECT {
-                top: mon.rect.top,
+                top: if super::pages::fixed(mon.hmonitor.0 as isize) {
+                    mon.work.top
+                } else {
+                    mon.rect.top
+                },
                 ..mon.work
             },
             source,
         );
+        if GetForegroundWindow() != fg {
+            return;
+        }
+        // 最小化前先接管托盘，避免新桌面出现时同时触发纵向上浮。
+        let dock = frame
+            .as_ref()
+            .and_then(|_| super::pages::DockPage::request(mon, true, true));
+        // 等待主线程绘制期间若用户切走，不再收起原来的窗口。
         if GetForegroundWindow() != fg {
             return;
         }
@@ -163,7 +175,7 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
         if let Some(frame) = frame {
             let bar = super::pages::handoff(true)
                 .and_then(|(area, data)| super::backdrop::Backdrop::strip(area, &data));
-            frame.reveal_desktop(next, bar);
+            frame.reveal_desktop(next, bar, dock);
         }
     }
 }

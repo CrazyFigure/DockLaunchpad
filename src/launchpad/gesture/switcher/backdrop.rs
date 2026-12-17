@@ -10,6 +10,8 @@ pub(super) struct Backdrop {
     host: Host,
     pixels: DibTarget,
     area: RECT,
+    // 透明 Dock 的边界是整屏，不能按自身宽度判断移出。
+    dock_screen: Option<RECT>,
     // 单屏可直接平移已上传的位图，多屏仍裁切以免盖到相邻显示器。
     move_only: bool,
 }
@@ -74,11 +76,20 @@ impl Backdrop {
         Self::new(area, pixels)
     }
 
+    /// 保留 Dock 预乘透明度，使用本屏边界裁剪两侧的横向位移。
+    pub(super) unsafe fn dock(area: RECT, data: &[u32], screen: RECT) -> Option<Self> {
+        let mut frame = Self::strip(area, data)?;
+        frame.dock_screen = Some(screen);
+        frame.move_only = false;
+        Some(frame)
+    }
+
     unsafe fn new(area: RECT, pixels: DibTarget) -> Option<Self> {
         Some(Self {
             host: Host::new(area, WS_EX_LAYERED)?,
             pixels,
             area,
+            dock_screen: None,
             move_only: GetSystemMetrics(SM_CMONITORS) == 1
                 && area.left == 0
                 && area.right == GetSystemMetrics(SM_CXSCREEN),
@@ -99,7 +110,10 @@ impl Backdrop {
     /// 左移裁掉源图左侧，右移缩短右侧，保证负坐标副屏也不会越界。
     pub(super) unsafe fn present(&self, dx: i32) -> windows::core::Result<()> {
         // 完全移出时隐藏宿主，反向拖动时可再次显示；零宽位图不能交给系统。
-        if dx.abs() >= self.pixels.w {
+        let bounds = self.dock_screen.unwrap_or(self.area);
+        let left = (self.area.left + dx).max(bounds.left);
+        let right = (self.area.right + dx).min(bounds.right);
+        if right <= left {
             let _ = ShowWindow(self.host.0, SW_HIDE);
             return Ok(());
         }
@@ -115,18 +129,31 @@ impl Backdrop {
                 SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
             );
         }
-        let offset = if self.move_only { 0 } else { dx };
         let dst = POINT {
-            x: self.area.left + if self.move_only { dx } else { dx.max(0) },
+            x: if self.move_only {
+                self.area.left + dx
+            } else {
+                left
+            },
             y: self.area.top,
         };
         let src = POINT {
-            x: (-offset).max(0),
+            x: dst.x - self.area.left - dx,
             y: 0,
         };
         let size = SIZE {
-            cx: self.pixels.w - offset.abs(),
+            cx: if self.move_only {
+                self.pixels.w
+            } else {
+                right - left
+            },
             cy: self.pixels.h,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
         };
         UpdateLayeredWindow(
             self.host.0,
@@ -136,8 +163,12 @@ impl Backdrop {
             self.pixels.mem_dc.unwrap_or_default(),
             Some(&src),
             COLORREF(0),
-            None,
-            ULW_OPAQUE,
+            self.dock_screen.map(|_| &blend as *const _),
+            if self.dock_screen.is_some() {
+                ULW_ALPHA
+            } else {
+                ULW_OPAQUE
+            },
         )?;
         if !IsWindowVisible(self.host.0).as_bool() {
             let _ = ShowWindow(self.host.0, SW_SHOWNOACTIVATE);
@@ -146,10 +177,17 @@ impl Backdrop {
     }
 
     /// 直接揭开已在副本下就绪的真实桌面。切勿对整屏设置录制排除，否则录屏中会先闪出桌面。
-    pub(super) unsafe fn reveal_desktop(self, next: bool, bar: Option<Self>) {
+    pub(super) unsafe fn reveal_desktop(
+        self,
+        next: bool,
+        bar: Option<Self>,
+        dock: Option<super::pages::DockPage>,
+    ) {
         animate(0.0, 1.0, 0.0, |p| {
             let (dx, old) = super::offsets(self.pixels.w, next, p);
-            self.present(old).is_ok() && bar.as_ref().is_none_or(|strip| strip.present(dx).is_ok())
+            self.present(old).is_ok()
+                && dock.as_ref().is_none_or(|d| d.present(dx, old))
+                && bar.as_ref().is_none_or(|strip| strip.present(dx).is_ok())
         });
     }
 }

@@ -599,16 +599,15 @@ mod tests {
         assert!((cfg.appearance.opacity - 0.55).abs() < 0.01);
         assert_eq!(Field::Opacity.get_choice(&cfg).map(|(i, _)| i), Some(0));
 
-        assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(0));
+        assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(2));
+        Field::DockMaterial.set_choice(&mut cfg, 0);
+        assert_eq!(cfg.appearance.dock_material, "liquid_glass");
         Field::DockMaterial.set_choice(&mut cfg, 1);
         assert_eq!(cfg.appearance.dock_material, "classic");
         assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(1));
-        Field::DockMaterial.set_choice(&mut cfg, 2);
-        cfg = cfg.normalized();
+        Field::DockMaterial.set_from(&mut cfg, &Config::default());
         assert_eq!(cfg.appearance.dock_material, "transparent");
         assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(2));
-        Field::DockMaterial.set_from(&mut cfg, &Config::default());
-        assert_eq!(cfg.appearance.dock_material, "liquid_glass");
 
         // 启动台预设与网格默认映射
         assert_eq!(Field::LpIconSize.get_choice(&Config::default()).map(|(i, _)| i), Some(2));
