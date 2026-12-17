@@ -1,5 +1,6 @@
 //! 跟手阶段仅改变合成位置。松手后才交接焦点、还原窗口并更新每屏顺序。
 use super::*;
+mod handoff;
 use crate::config::GesturesCfg;
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -63,6 +64,11 @@ impl Pending {
         }
     }
 
+    /// 连滑可能已经抬手，队列仅保留确认包时也应尽早交接。
+    fn next_swipe(&self) -> bool {
+        self.motion.is_some() || matches!(self.end, Some(Input::Release(_)))
+    }
+
     fn pop(&mut self) -> Option<Input> {
         self.end.take().or_else(|| self.motion.take())
     }
@@ -94,7 +100,7 @@ fn submit(event: Input) {
 pub(crate) fn drag(source: Source, screen: isize, left: bool, cfg: &GesturesCfg, progress: f32) {
     submit(Input::Drag(
         Route::new(source, screen, left, cfg),
-        progress.clamp(0., 0.96),
+        progress.clamp(0., 1.0),
     ));
 }
 
@@ -107,6 +113,12 @@ pub(crate) fn cancel(source: Source) {
 }
 
 type Orders = HashMap<(isize, bool), SwipeSeries>;
+
+/// 低级钩子会吞掉右键按下，系统按键状态不能代表用户是否还在慢滑。
+/// 保留长按预览，失去抬手包时仍有最终释放期限。
+fn preview_expired(idle: Duration, mouse_tracking: bool) -> bool {
+    idle >= Duration::from_secs(if mouse_tracking { 30 } else { 4 })
+}
 
 /// 输入坐标可以合并或突跳，画面每秒最多移动三屏，掉帧后单帧最多追赶 8%。
 fn advance(current: f32, goal: f32, seconds: f32) -> f32 {
@@ -254,44 +266,39 @@ impl Preview {
             }) {
                 return;
             }
-            // 最小化目标先展示合成器保留的画面，确认后再还原，取消时完全不动真实窗口。
-            let mut cover = None;
-            if IsIconic(target).as_bool() {
-                // 还原会改变实时缩略图尺寸，并叠加系统的放大动画。仅在此期间固定已滑到位的末帧。
-                cover = self
-                    .slide
-                    .as_ref()
-                    .and_then(|s| backdrop::Backdrop::capture(s.area));
-                if !self.valid() || !crate::dock::items::activate_window(target, false) {
+            let restoring = IsIconic(target).as_bool();
+            let has_bar = self.slide.as_ref().is_some_and(|s| s.bars.is_some());
+            // 先把已合成的末帧固定下来。窗口异步还原时，缩略图可能暂时为空或变成系统动画。
+            let cover = if restoring {
+                self.slide.as_ref().and_then(|s| {
+                    let mut area = s.area;
+                    if has_bar {
+                        area.top = win32::monitor_of_window(target)?.rect.top;
+                    }
+                    backdrop::Backdrop::capture(area)
+                })
+            } else {
+                None
+            };
+            if !self.valid() {
+                return;
+            }
+            if restoring {
+                if !crate::dock::items::activate_window(target, false) {
                     return;
                 }
-                let deadline = Instant::now() + Duration::from_millis(300);
-                while IsIconic(target).as_bool() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
+                if cover.is_some() {
+                    self.slide = None;
                 }
-                if IsIconic(target).as_bool() || !on_screen(target, screen) {
-                    return;
-                }
-                let _ = DwmFlush();
             }
-            if GetForegroundWindow() == self.fg {
-                activate_visible(target, self.fg, self.slide.is_some());
+            // 原窗口仍在前台或应用未完成重绘时，不因单次焦点波动撤走画面。
+            if !handoff::wait(target, self.fg, screen, restoring, || {
+                QUEUE.0.lock().unwrap().next_swipe()
+            }) {
+                return;
             }
-            if self.slide.as_ref().is_some_and(|s| s.bars.is_some())
-                && crate::dock::items::window_is_active(target, GetForegroundWindow())
-            {
-                pages::handoff();
-                let _ = DwmFlush();
-            }
-            if cover.is_some() {
-                // 覆盖系统还原过渡，切走焦点时立即让出画面。先撤下旧尺寸的实时层。
-                self.slide = None;
-                let until = Instant::now() + Duration::from_millis(200);
-                while Instant::now() < until
-                    && crate::dock::items::window_is_active(target, GetForegroundWindow())
-                {
-                    std::thread::sleep(Duration::from_millis(8));
-                }
+            if has_bar && crate::dock::items::window_is_active(target, GetForegroundWindow()) {
+                let _ = pages::handoff(false);
                 let _ = DwmFlush();
             }
         }
@@ -361,7 +368,16 @@ fn run() {
                     }
                     tracking = None;
                 }
-                None if last.elapsed() > Duration::from_secs(4) => {
+                None if tracking.is_some_and(|r| {
+                    let idle = last.elapsed();
+                    idle >= Duration::from_secs(4)
+                        && preview_expired(
+                            idle,
+                            r.source == Source::Mouse
+                                && super::super::STATE.lock().is_ok_and(|state| state.tracking),
+                        )
+                }) =>
+                {
                     preview = None;
                     tracking = None;
                 }
@@ -377,6 +393,17 @@ fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 满屏停住后还能继续回拉，只有松手确认才交出前台。
+    #[test]
+    fn held_drag_can_reach_endpoint_and_reverse() {
+        assert!(!preview_expired(Duration::from_secs(8), true));
+        assert!(preview_expired(Duration::from_secs(8), false));
+        assert!(preview_expired(Duration::from_secs(30), true));
+        let end = advance(0.98, 1.0, 0.016);
+        assert_eq!(end, 1.0);
+        assert_eq!(advance(end, 0.97, 0.016), 0.97);
+    }
 
     /// 合并成一次的整屏快划也要经过中间帧，慢速回拉则精确跟随输入。
     #[test]
@@ -408,6 +435,7 @@ mod tests {
         assert!(matches!(pending.pop(), Some(Input::Drag(_, 999.0))));
         pending.push(Input::Drag(route, 0.4));
         pending.push(Input::Release(route));
+        assert!(pending.next_swipe());
         pending.push(Input::Drag(route, 0.2));
         assert!(matches!(pending.pop(), Some(Input::Release(_))));
         assert!(matches!(pending.pop(), Some(Input::Drag(_, 0.2))));

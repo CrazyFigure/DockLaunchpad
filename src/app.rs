@@ -2028,12 +2028,7 @@ impl App {
             let hmon = bar.monitor.hmonitor.0 as isize;
             if let Some(target_hwnd) = Self::bar_fusion_target(&self.snap, hmon, cfg) {
                 if bar.fused_hwnd != target_hwnd || bar.mode != crate::topbar::ColorMode::Fused {
-                    // 横滑副本与真实顶栏使用相同起始色，避免切入时先闪回上一个应用的颜色。
-                    if let Some(rgb) = pages::preview_color(hmon, target_hwnd) {
-                        bar.set_fused_target(Some(rgb), bar.desktop_base, true);
-                    }
-                    bar.fused_hwnd = target_hwnd;
-                    bar.color_dirty = true;
+                    pages::adopt(bar, target_hwnd);
                 }
                 if bar.color_dirty {
                     need_sample = true;
@@ -2062,7 +2057,8 @@ impl App {
         // 先更新各屏目标，再决定是否需要监听同一窗口内的颜色变化。
         self.sync_topbar_timer();
         let any_fused = self.topbars.iter().any(|b| b.fused_hwnd != 0);
-        if !any_fused {
+        // 已拿到滑入画面的颜色时，上一窗口尚未触发的延迟校对也应结束。
+        if !any_fused || (pages::active() && !need_sample) {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_COLOR_RECHECK);
             }
@@ -2246,7 +2242,7 @@ impl App {
         }
         let Some(input) = crate::topbar::tray_popup::last_input_tick() else { return };
         let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
-        if caption_probe_due(now, input, self.last_caption_probe) {
+        if !pages::is_swipe_input(self.snap.foreground, input) && caption_probe_due(now, input, self.last_caption_probe) {
             self.last_caption_probe = Some(now);
             self.sample_topbar(CaptionSample::AfterInput);
         }
@@ -2319,11 +2315,7 @@ impl App {
             *unsafe { Box::from_raw(lparam as *mut CaptionResult) };
         // 刚起滑时仍可能有上一轮取色在途，不能把两页混合色记入应用缓存。
         if pages::active() {
-            for bar in &mut self.topbars {
-                if bar.fused_hwnd == target && target != 0 {
-                    bar.color_dirty = true;
-                }
-            }
+            // 常规采样发出时已有待取色标记，交接成功清除后不能重新置脏。
             return;
         }
         // 后台取色期间可能切换了前台窗口或打开菜单，快速复查不能覆盖新状态。
@@ -3178,8 +3170,9 @@ impl App {
         if let Some(dock) = self.docks.get(i) {
             // 滑过桌面时只延后智能模式的自动显示，保留底边主动唤出及原有工作区。
             if state.0 && self.config.dock.hide_mode == "smart_maximized"
-                && !self.dock_revealed && !dock.want_visible
-                && pages::delay_dock(dock.monitor.hmonitor.0 as isize)
+                && !self.dock_revealed
+                && (pages::departing(dock.monitor.hmonitor.0 as isize)
+                    || (!dock.want_visible && pages::delay_dock(dock.monitor.hmonitor.0 as isize)))
             {
                 return (false, true);
             }
@@ -7483,6 +7476,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         pages::WM_PAGES => {
             if wparam.0 == pages::SESSION_CHANGED {
                 pages::clear_preview();
+                // 起滑前发出的采样即便在交接后才返回，也不能覆盖已经确认的颜色。
+                if pages::active() {
+                    app.color_token += 1;
+                }
             }
             if pages::active() {
                 app.cancel_background_tray_refresh();
@@ -7493,7 +7490,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     app.refresh_tray();
                 }
             }
-            if wparam.0 == pages::RENDER_BAR {
+            if wparam.0 == pages::DOCK_CHANGED {
+                app.ensure_frame();
+            } else if wparam.0 == pages::RENDER_BAR {
                 pages::render(app);
             } else if wparam.0 == pages::HANDOFF_BAR {
                 pages::repaint(app);

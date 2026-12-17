@@ -1086,7 +1086,7 @@ pub(crate) fn fills_work_area(rect: RECT, mon: MonitorInfo) -> bool {
     classify_window_coverage(rect, mon.rect, mon.work, false, false) != WindowCoverage::None
 }
 
-unsafe fn window_cloaked(hwnd: HWND) -> bool {
+pub(crate) unsafe fn window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     let _ = DwmGetWindowAttribute(
         hwnd,
@@ -1242,12 +1242,26 @@ fn is_app_window_kind(hwnd: HWND, class: &str, expanded: bool) -> bool {
 }
 
 /// 最小化后 IsZoomed 和屏幕坐标都会失真，沿用最近一次可见状态，关闭或还原后清除。
-static EXPANDED_WINDOWS: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
+static EXPANDED_WINDOWS: Mutex<Vec<ExpandedFrame>> = Mutex::new(Vec::new());
 
-/// 用进程号校验窗口句柄，避免把其他进程新建的窗口误当作最大化窗口。
-pub(crate) fn expanded_before_minimize(hwnd: HWND) -> bool {
-    let key = (hwnd.0 as isize, window_pid(hwnd));
-    EXPANDED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+#[derive(Clone, Copy)]
+struct ExpandedFrame {
+    hwnd: isize,
+    pid: u32,
+    source_offset: (i32, i32),
+}
+
+/// 最小化后无法再测量隐藏边框，保留各窗口自己的取图起点，包括无边框窗口的零偏移。
+pub(crate) fn expanded_source_offset(hwnd: HWND) -> Option<(i32, i32)> {
+    let pid = window_pid(hwnd);
+    EXPANDED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find(|frame| frame.hwnd == hwnd.0 as isize && frame.pid == pid)
+        .map(|frame| frame.source_offset)
+}
+
+/// 自绘窗口可能没有系统调整边框，按实际可见区域计算源图偏移。
+pub(crate) fn frame_offset(outer: RECT, visible: RECT) -> (i32, i32) {
+    ((visible.left - outer.left).max(0), (visible.top - outer.top).max(0))
 }
 
 /// 按四条边判定全屏，避免普通大窗口仅因尺寸相近而被当成独立空间。
@@ -1264,7 +1278,7 @@ pub(crate) fn expanded_window(hwnd: HWND, mon: MonitorInfo) -> bool {
 
 #[derive(Default)]
 struct EnumScan {
-    expanded: Vec<(isize, u32)>,
+    expanded: Vec<ExpandedFrame>,
     released: Vec<ReleasedTop>,
     windows: Vec<WinInfo>,
     /// 同一轮多个窗口共用进程身份查询，下一轮可跟进新启动或重新挂载的进程。
@@ -1507,14 +1521,18 @@ unsafe extern "system" fn enum_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let title = window_text(hwnd);
         let display_name = app_display_name(&exe_raw, Some(&title));
         let minimized = IsIconic(hwnd).as_bool();
-        if minimized && expanded_before_minimize(hwnd) {
-            scan.expanded.push((hwnd.0 as isize, window_pid(hwnd)));
-        }
-        if !minimized {
+        if minimized {
+            if let Some(source_offset) = expanded_source_offset(hwnd) {
+                scan.expanded.push(ExpandedFrame { hwnd: hwnd.0 as isize, pid: window_pid(hwnd), source_offset });
+            }
+        } else {
             if let Some(mon) = monitor_of_window(hwnd) {
                 // 按窗口记录，不能只记每屏最前面的一个最大化窗口。
                 if expanded_window(hwnd, mon) {
-                    scan.expanded.push((hwnd.0 as isize, window_pid(hwnd)));
+                    let visible = visible_window_rect(hwnd);
+                    let source_offset = crate::win32::window_rect(hwnd)
+                        .map(|outer| frame_offset(outer, visible)).unwrap_or_default();
+                    scan.expanded.push(ExpandedFrame { hwnd: hwnd.0 as isize, pid: window_pid(hwnd), source_offset });
                 }
                 let hmon = mon.hmonitor.0 as isize;
                 if !scan.decided_monitors.contains(&hmon) {

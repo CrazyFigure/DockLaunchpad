@@ -19,7 +19,7 @@ pub(super) unsafe fn expanded(hwnd: HWND, mon: MonitorInfo) -> bool {
     if !IsIconic(hwnd).as_bool() {
         return monitor::expanded_window(hwnd, mon);
     }
-    if monitor::expanded_before_minimize(hwnd) {
+    if monitor::expanded_source_offset(hwnd).is_some() {
         return true;
     }
     let mut p = WINDOWPLACEMENT {
@@ -137,10 +137,15 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
     if GetForegroundWindow() == fg {
         // 收起窗口前保留本屏画面，避免最小化导致滑出的缩略图中途消失。
         // 包含顶部菜单栏，底部常驻 Dock 和系统任务栏留在各自的保留区。
-        let frame = super::backdrop::Backdrop::capture(windows::Win32::Foundation::RECT {
-            top: mon.rect.top,
-            ..mon.work
-        });
+        let owner = GetAncestor(fg, GA_ROOTOWNER);
+        let source = scan.windows.contains(&(owner, true)).then_some(owner);
+        let frame = super::backdrop::Backdrop::capture_app(
+            windows::Win32::Foundation::RECT {
+                top: mon.rect.top,
+                ..mon.work
+            },
+            source,
+        );
         if GetForegroundWindow() != fg {
             return;
         }
@@ -157,8 +162,9 @@ pub(super) unsafe fn commit_desktop(scan: Scan, fg: HWND, next: bool) {
             std::thread::sleep(Duration::from_millis(5));
         }
         if let Some(frame) = frame {
-            super::pages::handoff();
-            frame.reveal_desktop(next);
+            let bar = super::pages::handoff(true)
+                .and_then(|(area, data)| super::backdrop::Backdrop::strip(area, &data));
+            frame.reveal_desktop(next, bar);
         }
     }
 }

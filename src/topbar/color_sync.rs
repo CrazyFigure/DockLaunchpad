@@ -124,7 +124,7 @@ unsafe fn point_belongs_to_window(hwnd: HWND, screen_x: i32, screen_y: i32) -> b
 }
 
 /// 从抓取到的标题栏像素条带中按右/左分区归桶提取主色，并跳过被顶层浮窗遮挡的采样列（纯函数，便于单测）。
-fn extract_dominant_strip_color(slice: &[u32], w: i32, h: i32, col_visible: &[bool]) -> Option<Rgb> {
+pub(crate) fn extract_dominant_strip_color(slice: &[u32], w: i32, h: i32, col_visible: &[bool]) -> Option<Rgb> {
     if w <= 0 || h <= 0 || slice.len() < (w * h) as usize || col_visible.len() < w as usize {
         return None;
     }
@@ -153,7 +153,8 @@ fn extract_dominant_strip_color(slice: &[u32], w: i32, h: i32, col_visible: &[bo
                 x += step;
             }
         }
-        if let Some((_, &(cnt, sr, sg, sb))) = bins.iter().max_by_key(|(_, v)| v.0) {
+        // 同色块面积相等时按固定顺序取舍，避免预览与真实窗口因哈希迭代顺序选出不同主色。
+        if let Some((_, &(cnt, sr, sg, sb))) = bins.iter().max_by_key(|(key, v)| (v.0, **key)) {
             if cnt >= 24 {
                 return Some(Rgb::new(
                     (sr / cnt as u64) as u8,
@@ -166,15 +167,20 @@ fn extract_dominant_strip_color(slice: &[u32], w: i32, h: i32, col_visible: &[bo
     None
 }
 
-/// 主路径：仅截取目标最大化窗口顶部栏紧下方未受遮挡的标题栏条带（兼容 GPU 加速软件并避免采到浮窗黑底）。
+/// 预览与真实窗口使用同一组屏幕坐标，避开标题栏细边、标签和右侧控制按钮。
+pub(crate) fn caption_strip(mon: RECT, topbar_h: i32) -> RECT {
+    let width = (mon.right - mon.left).clamp(128, 8192);
+    let left = (width as f32 * 0.30) as i32;
+    let w = ((width as f32 * 0.84) as i32 - left).max(64);
+    let top = mon.top + topbar_h + 4;
+    RECT { left: mon.left + left, top, right: mon.left + left + w, bottom: top + 10 }
+}
+
+/// 主路径：仅截取目标最大化窗口顶部栏紧下方未受遮挡的真实标题栏条带（兼容 GPU 加速软件并避免采到浮窗黑底）。
 pub fn sample_below_topbar_for_window(hwnd: HWND, mon: RECT, topbar_h: i32) -> Option<Rgb> {
-    let mon_w = (mon.right - mon.left).clamp(128, 8192);
-    let x_start = (mon_w as f32 * 0.30) as i32;
-    let x_end = (mon_w as f32 * 0.84) as i32;
-    let w = (x_end - x_start).max(64);
-    // 跳过最顶部 3px 窗口细边，采样 y = topbar_h + 4 .. topbar_h + 14 的 10px 条带
-    let y_start = mon.top + topbar_h.max(1) + 4;
-    let h = 10;
+    let strip = caption_strip(mon, topbar_h.max(1));
+    let (x_start, y_start) = (strip.left - mon.left, strip.top);
+    let (w, h) = (strip.right - strip.left, strip.bottom - strip.top);
     unsafe {
         // 先创建离线 DIB，避免 GetDC 后提前返回造成桌面 DC 泄漏
         let (hdc, bmp, old, ptr) = dib_section(w, h)?;
@@ -2329,6 +2335,17 @@ mod tests {
         let rendered = bd.render_to_size(120, 30);
         assert_eq!(rendered.len(), 120 * 30);
         assert!(rendered.iter().all(|&px| (px >> 24) == 0xFF));
+    }
+
+    #[test]
+    fn swipe_caption_uses_same_pixels_and_stable_ties() {
+        let screen = RECT { left: -1920, top: -125, right: 0, bottom: 955 };
+        let work = RECT { top: -65, ..screen };
+        assert_eq!(caption_strip(screen, 60), caption_strip(work, 0));
+        let pixels = [vec![0x123456; 50], vec![0xabcdef; 50]].concat();
+        for _ in 0..32 {
+            assert_eq!(extract_dominant_strip_color(&pixels, 10, 10, &[true; 10]), Some(Rgb::new(0xab, 0xcd, 0xef)));
+        }
     }
 
     #[test]

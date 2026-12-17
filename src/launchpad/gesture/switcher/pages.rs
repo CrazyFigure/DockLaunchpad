@@ -16,6 +16,8 @@ pub(crate) const WM_PAGES: u32 = WM_APP + 107;
 pub(crate) const SESSION_CHANGED: usize = 0;
 pub(crate) const RENDER_BAR: usize = 1;
 pub(crate) const HANDOFF_BAR: usize = 2;
+pub(crate) const DOCK_CHANGED: usize = 3;
+static DEPARTING: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE: AtomicIsize = AtomicIsize::new(0);
 static DESKTOP: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 
@@ -45,9 +47,19 @@ impl Drop for Session {
                 *until = Instant::now() + Duration::from_millis(220);
             }
         }
+        DEPARTING.store(0, Ordering::Release);
         ACTIVE.store(0, Ordering::Release);
         post(SESSION_CHANGED);
     }
+}
+
+/// 桌面已定格，智能 Dock 可立即开始下沉，取消时由现有显隐动画反向恢复。
+pub(super) fn depart(screen: isize) {
+    DEPARTING.store(screen, Ordering::Release);
+    post(DOCK_CHANGED);
+}
+pub(crate) fn departing(screen: isize) -> bool {
+    screen != 0 && DEPARTING.load(Ordering::Acquire) == screen
 }
 
 pub(crate) fn active() -> bool {
@@ -81,42 +93,73 @@ struct Request {
     target: isize,
     screen: isize,
     expanded: bool,
+    sampled: Option<Rgb>,
     reply: mpsc::Sender<(RECT, Vec<u32>)>,
 }
 // 在撤掉副本前让主线程处理前台事件并提交最新图标。超时不阻塞正常切换。
-static HANDOFF: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+type BarPixels = (RECT, Vec<u32>);
+struct Handoff {
+    desktop: bool,
+    done: mpsc::Sender<Option<BarPixels>>,
+}
+static HANDOFF: Mutex<Option<Handoff>> = Mutex::new(None);
 
-pub(super) fn handoff() {
+pub(super) fn handoff(desktop: bool) -> Option<BarPixels> {
     let (tx, rx) = mpsc::channel();
-    *HANDOFF.lock().unwrap() = Some(tx);
-    if post(HANDOFF_BAR) {
-        let _ = rx.recv_timeout(Duration::from_millis(60));
-    }
+    *HANDOFF.lock().unwrap() = Some(Handoff { desktop, done: tx });
+    let reply = post(HANDOFF_BAR)
+        .then(|| rx.recv_timeout(Duration::from_millis(80)).ok())
+        .flatten()
+        .flatten();
     HANDOFF.lock().unwrap().take();
+    reply
 }
 
 pub(crate) fn repaint(app: &mut App) {
-    let Some(done) = HANDOFF.lock().unwrap().take() else {
+    let Some(Handoff { desktop, done }) = HANDOFF.lock().unwrap().take() else {
         return;
     };
     let screen = ACTIVE.load(Ordering::Acquire);
     if app.snap.foreground != unsafe { GetForegroundWindow() }.0 as isize {
         app.on_monitor_event();
     }
-    if let Some(bar) = app
+    let frame = app
         .topbars
         .iter_mut()
         .find(|b| b.visible && b.monitor.hmonitor.0 as isize == screen)
-    {
-        crate::topbar::render::paint_immediate(
-            bar.hwnd,
-            bar,
-            &app.config.topbar,
-            &app.config.appearance,
-            &app.tray_icons,
-        );
-    }
-    let _ = done.send(());
+        .and_then(|bar| {
+            crate::topbar::render::paint_immediate(
+                bar.hwnd,
+                bar,
+                &app.config.topbar,
+                &app.config.appearance,
+                &app.tray_icons,
+            );
+            if !desktop {
+                return None;
+            }
+            // 桌面顶栏从主线程已绘制的缓冲读取，无需穿透整屏遮罩。
+            let area = win32::window_rect(bar.hwnd)?;
+            let target = &bar.target;
+            if target.ptr.is_null()
+                || target.w != area.right - area.left
+                || target.h != area.bottom - area.top
+            {
+                return None;
+            }
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+                Some((
+                    area,
+                    std::slice::from_raw_parts(
+                        target.ptr.cast::<u32>(),
+                        (target.w * target.h) as usize,
+                    )
+                    .to_vec(),
+                ))
+            }
+        });
+    let _ = done.send(frame);
 }
 
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
@@ -135,11 +178,18 @@ impl Bars {
         {
             return None;
         }
+        let expanded = spaces::expanded(target, mon);
+        let sampled = if expanded {
+            Backdrop::caption(target, mon.work)
+        } else {
+            None
+        };
         let (reply, rx) = mpsc::channel();
         *REQUEST.lock().unwrap() = Some(Request {
             target: target.0 as isize,
             screen: mon.hmonitor.0 as isize,
-            expanded: spaces::expanded(target, mon),
+            expanded,
+            sampled,
             reply,
         });
         let result = post(RENDER_BAR)
@@ -153,29 +203,66 @@ impl Bars {
         })
     }
 
+    /// 离开桌面时旧顶栏已在整页内，只需绘制滑入的应用顶栏。
+    pub(super) unsafe fn enter(&self, incoming: i32) -> bool {
+        self.incoming.present(incoming).is_ok()
+    }
+
     pub(super) unsafe fn present(&self, incoming: i32, outgoing: i32) -> bool {
         self.outgoing.present(outgoing).is_ok() && self.incoming.present(incoming).is_ok()
     }
 }
 
-// 复用上次已确认的应用颜色，首次切换使用系统标题栏提示，避免在动画线程等待 PrintWindow。
+/// 只有直接读到窗口画面时才算已完成取色，系统提示色和旧缓存仍需事后校对。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewColor {
+    screen: isize,
+    target: isize,
+    rgb: Rgb,
+    sampled: bool,
+}
+
 thread_local! {
-    // 真实窗口接手时先用动画末帧的颜色，再由正常采样更新。
-    static PREVIEW:std::cell::Cell<Option<(isize,isize,Rgb)>>=const{std::cell::Cell::new(None)};
+    // 记住交接时的输入，避免把刚结束的滑动当成应用内的新操作。
+    static HANDOFF_INPUT: std::cell::Cell<Option<(isize,u32)>>=const{std::cell::Cell::new(None)};
+    static PREVIEW:std::cell::Cell<Option<PreviewColor>>=const{std::cell::Cell::new(None)};
     static COLORS: std::cell::RefCell<Vec<(isize,u32,Rgb)>> = const {std::cell::RefCell::new(Vec::new())};
 }
 
-pub(crate) fn preview_color(screen: isize, target: isize) -> Option<Rgb> {
+fn preview_color(screen: isize, target: isize) -> Option<PreviewColor> {
     if ACTIVE.load(Ordering::Acquire) != screen {
         return None;
     }
     PREVIEW
         .get()
-        .filter(|&(id, hwnd, _)| id == screen && hwnd == target)
-        .map(|(_, _, rgb)| rgb)
+        .filter(|p| p.screen == screen && p.target == target)
+}
+
+/// 交接时直接完成融合，不再从旧应用颜色插值。只对确实取到的目标免除首采和延迟复查。
+pub(crate) fn adopt(bar: &mut crate::topbar::TopBar, target: isize) {
+    let preview = preview_color(bar.monitor.hmonitor.0 as isize, target);
+    if let Some(p) = preview {
+        bar.set_fused_target(Some(p.rgb), bar.desktop_base, true);
+        if p.sampled {
+            remember_color(target, p.rgb);
+        }
+    }
+    bar.fused_hwnd = target;
+    bar.color_dirty = !preview.is_some_and(|p| p.sampled);
+}
+
+/// 只抑制本次手势自身触发的复查，换窗口、换主题和新输入仍正常取色。
+pub(crate) fn is_swipe_input(target: isize, input: u32) -> bool {
+    HANDOFF_INPUT.get() == Some((target, input))
 }
 
 pub(crate) fn clear_preview() {
+    if let Some(p) = PREVIEW.get().filter(|p| {
+        p.sampled && !active() && unsafe { GetForegroundWindow() }.0 as isize == p.target
+    }) {
+        HANDOFF_INPUT
+            .set(crate::topbar::tray_popup::last_input_tick().map(|tick| (p.target, tick)));
+    }
     PREVIEW.set(None);
 }
 
@@ -216,12 +303,14 @@ pub(crate) fn render(app: &mut App) {
         && cfg.adaptive_maximized_color
         && !color_sync::is_excluded(&window.exe, &cfg.adaptive_color_exclude)
     {
-        COLORS
-            .with_borrow(|colors| {
-                colors
-                    .iter()
-                    .find(|item| item.0 == req.target && item.1 == window.pid)
-                    .map(|item| item.2)
+        req.sampled
+            .or_else(|| {
+                COLORS.with_borrow(|colors| {
+                    colors
+                        .iter()
+                        .find(|item| item.0 == req.target && item.1 == window.pid)
+                        .map(|item| item.2)
+                })
             })
             .or_else(|| color_sync::caption_color_fallback(window.hwnd))
     } else {
@@ -271,7 +360,12 @@ pub(crate) fn render(app: &mut App) {
     ) = old;
     if let Some(data) = data {
         if req.reply.send((area, data)).is_ok() {
-            PREVIEW.set(color.map(|rgb| (req.screen, req.target, rgb)));
+            PREVIEW.set(color.map(|rgb| PreviewColor {
+                screen: req.screen,
+                target: req.target,
+                rgb,
+                sampled: req.sampled.is_some(),
+            }));
         }
     }
 }
@@ -294,6 +388,10 @@ mod tests {
             let mon = app.docks[0].monitor;
             let screen = mon.hmonitor.0 as isize;
             let _session = Session::begin(screen);
+            HANDOFF_INPUT.set(Some((17, 45)));
+            assert!(is_swipe_input(17, 45));
+            assert!(!is_swipe_input(17, 46));
+            assert!(!is_swipe_input(18, 45));
             app.config.topbar.adaptive_maximized_color = true;
             let target = app.hwnd.0 as isize;
             let caption = Rgb::new(45, 50, 65);
@@ -350,15 +448,35 @@ mod tests {
                 };
                 assert!(app.tray_icons.insert_live_if_changed(key, px, generation));
                 let (reply, rx) = mpsc::channel();
+                // 首次使用缓存，之后让后台应用切换为浅色，再切回深色。
+                let sampled = match generation {
+                    1 => None,
+                    2 => Some(Rgb::new(226, 232, 240)),
+                    _ => Some(Rgb::new(18, 24, 32)),
+                };
                 *REQUEST.lock().unwrap() = Some(Request {
                     target: app.hwnd.0 as isize,
                     screen,
                     expanded: true,
+                    sampled,
                     reply,
                 });
                 render(app);
                 let (area, data) = rx.recv().unwrap();
-                assert_eq!(preview_color(screen, target), Some(caption));
+                let expected = sampled.unwrap_or(caption);
+                assert_eq!(preview_color(screen, target).unwrap().rgb, expected);
+                let bar = &mut app.topbars[0];
+                adopt(bar, target);
+                assert_eq!(bar.color_dirty, sampled.is_none());
+                assert_eq!(bar.cur_fused, expected);
+                assert_eq!(bar.dark_text, expected.use_dark_text());
+                assert!(!bar.tick_color(16., 280));
+                assert_eq!(bar.cur_fused, expected);
+                // 校验离线顶栏中央的背景像素和真实顶栏使用同一颜色。
+                let middle = (bar.height / 2 * mon.width() + mon.width() / 2) as usize;
+                let rgb =
+                    ((expected.r as u32) << 16) | ((expected.g as u32) << 8) | expected.b as u32;
+                assert_eq!(data[middle] & 0xffffff, rgb);
                 assert_eq!(preview_color(screen + 1, target), None);
                 assert_eq!(preview_color(screen, target + 1), None);
                 assert_eq!(app.topbars[0].hits, hits);
@@ -404,6 +522,7 @@ mod tests {
                 target,
                 screen,
                 expanded: true,
+                sampled: None,
                 reply,
             });
             render(app);
@@ -418,6 +537,19 @@ mod tests {
     fn native_desktop_dock_delay() {
         crate::app::tests::with_test_dock(|app| {
             let screen = app.docks[0].monitor.hmonitor.0 as isize;
+            // 已显示的智能 Dock 在离开桌面时就开始下沉，回拉后立即恢复。
+            app.config.dock.hide_mode = "smart_maximized".into();
+            app.docks[0].want_visible = true;
+            app.dock_revealed = false;
+            let leaving = Session::begin(screen);
+            depart(screen);
+            assert_eq!(app.dock_state(0), (false, true));
+            assert!(!departing(screen + 1));
+            app.config.dock.hide_mode = "always".into();
+            assert_eq!(app.dock_state(0), (true, false));
+            app.config.dock.hide_mode = "smart_maximized".into();
+            drop(leaving);
+            assert_eq!(app.dock_state(0), (true, false));
             app.docks[0].want_visible = false;
             app.dock_revealed = false;
             app.config.dock.hide_mode = "smart_maximized".into();

@@ -192,6 +192,7 @@ struct Host(HWND);
 
 struct Layer {
     handle: isize,
+    source_offset: (i32, i32),
     rect: RECT,
     bounds: RECT,
 }
@@ -199,9 +200,10 @@ struct Layer {
 impl Layer {
     /// 用系统报告的原始尺寸定位缩略图，保留最大化窗口的屏外边框。
     unsafe fn new(host: HWND, source: HWND, area: RECT) -> Option<Self> {
-        let r = win32::window_rect(source)?;
+        let outer = win32::window_rect(source)?;
         let mut layer = Self {
             handle: DwmRegisterThumbnail(host, source).ok()?,
+            source_offset: (0, 0),
             rect: RECT::default(),
             bounds: RECT {
                 left: 0,
@@ -222,9 +224,21 @@ impl Layer {
                 ..Default::default()
             };
             let mon = win32::monitor_of_window(source)?;
-            if GetWindowPlacement(source, &mut placement).is_err()
-                || placement.flags.contains(WPF_RESTORETOMAXIMIZED)
-            {
+            if let Some(offset) = monitor::expanded_source_offset(source) {
+                layer.source_offset = offset;
+                area
+            } else if GetWindowPlacement(source, &mut placement).is_err() {
+                area
+            } else if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+                // 启动时已经最小化，只有标准可调整窗口按所在屏幕的系统边框估算。
+                if GetWindowLongPtrW(source, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 {
+                    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, mon.dpi);
+                    layer.source_offset = (
+                        GetSystemMetricsForDpi(SM_CXSIZEFRAME, mon.dpi) + pad,
+                        GetSystemMetricsForDpi(SM_CYSIZEFRAME, mon.dpi) + pad,
+                    );
+                }
                 area
             } else {
                 let mut normal = placement.rcNormalPosition;
@@ -245,15 +259,21 @@ impl Layer {
                 {
                     normal.bottom = normal.top + size.cy;
                 }
+                layer.source_offset = (
+                    (border / 2).max(0),
+                    ((normal.bottom - normal.top - size.cy) / 2).max(0),
+                );
                 normal
             }
         } else {
             // DWM 可能已裁掉不可见边框。此时按可见边界定位，不能在原始窗口内居中。
             let visible = monitor::visible_window_rect(source);
             if visible.right - visible.left == size.cx && visible.bottom - visible.top == size.cy {
+                // 缩略图尺寸已扣除隐藏边框，但显式 rcSource 仍从原始窗口左上角计数。
+                layer.source_offset = monitor::frame_offset(outer, visible);
                 visible
             } else {
-                r
+                outer
             }
         };
         let left = r.left - area.left + (r.right - r.left - size.cx) / 2;
@@ -283,10 +303,10 @@ impl Layer {
             props.dwFlags |= DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY;
             props.rcDestination = dest;
             props.rcSource = RECT {
-                left: dest.left - self.rect.left - dx,
-                right: dest.right - self.rect.left - dx,
-                top: dest.top - self.rect.top,
-                bottom: dest.bottom - self.rect.top,
+                left: dest.left - self.rect.left - dx + self.source_offset.0,
+                right: dest.right - self.rect.left - dx + self.source_offset.0,
+                top: dest.top - self.rect.top + self.source_offset.1,
+                bottom: dest.bottom - self.rect.top + self.source_offset.1,
             };
             props.opacity = 255;
             props.fVisible = true.into();
@@ -408,22 +428,34 @@ impl Slide {
     unsafe fn prepare_pages(&mut self, mon: win32::MonitorInfo, target: HWND, from_desktop: bool) {
         self.bars = pages::Bars::new(mon, target);
         if from_desktop {
-            self.desktop = backdrop::Backdrop::read(self.area);
+            // 桌面和当前顶栏在同一张原尺寸位图上，移动时只需一次提交。
+            let top = if self.bars.is_some() {
+                mon.rect.top
+            } else {
+                self.area.top
+            };
+            self.desktop = backdrop::Backdrop::read(RECT { top, ..self.area });
+            if self.desktop.is_some() {
+                pages::depart(mon.hmonitor.0 as isize);
+            }
         }
     }
 
     /// 跟手和松手动画共用相同的两页坐标，进度为零时原窗口完全可见。
     unsafe fn present(&self, next: bool, progress: f32) -> bool {
         let (page_in, page_out) = offsets(self.incoming.bounds.right, next, progress);
-        if let Some(bars) = &self.bars {
-            if !bars.present(page_in, page_out) {
-                return false;
-            }
-        }
         if let Some(page) = &self.desktop {
-            if page.present(page_out).is_err() {
+            if page.present(page_out).is_err()
+                || self.bars.as_ref().is_some_and(|bars| !bars.enter(page_in))
+            {
                 return false;
             }
+        } else if self
+            .bars
+            .as_ref()
+            .is_some_and(|bars| !bars.present(page_in, page_out))
+        {
+            return false;
         }
         let (mut incoming, mut outgoing) = (page_in, page_out);
         if self.shade.is_some() {
@@ -713,6 +745,10 @@ mod tests {
             };
             let white = make(6);
             let black = make(4);
+            assert_eq!(
+                Layer::new(black, white, area).unwrap().source_offset,
+                (0, 0)
+            );
             let sample = || {
                 for _ in 0..4 {
                     DwmFlush().unwrap();
@@ -750,6 +786,12 @@ mod tests {
             }
             let before = sample();
             let fg = GetForegroundWindow();
+            // 黑窗模拟置顶工具，真正滑出的白色应用画面不能带有它的副本。
+            let frame = backdrop::Backdrop::capture_app(area, Some(white)).unwrap();
+            assert_eq!(sample(), [0xffffff; 2]);
+            assert!(frame.recordable());
+            drop(frame);
+            assert_eq!(sample(), before);
             let mut records = Vec::new();
             for mode in 0..3 {
                 if mode == 1 {
@@ -773,6 +815,16 @@ mod tests {
                 for left in [true, false] {
                     let slide = Slide::new(black, white).unwrap();
                     assert!(slide.outgoing.is_some());
+                    // 即使白窗在黑窗后面或已最小化，也必须在滑入前读到白窗的颜色。
+                    if mode != 2 && left {
+                        let rgb = backdrop::Backdrop::caption(white, area);
+                        assert_eq!(
+                            rgb,
+                            Some(crate::topbar::color_sync::Rgb::new(255, 255, 255)),
+                            "模式 {mode}"
+                        );
+                        assert_eq!(sample(), before);
+                    }
                     // 停在不同进度逐帧取样，确认未松手时分界线随行程移动。
                     if mode == 0 {
                         for (progress, color) in
@@ -816,6 +868,99 @@ mod tests {
                 assert_eq!(mid, expected, "模式 {mode}");
                 assert_eq!(after, before);
             }
+        }
+    }
+
+    /// 用客户区内的实心色块核对实际合成像素，单看缩略图的目标矩形无法发现源坐标偏移。
+    #[test]
+    #[ignore]
+    fn native_content_alignment() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::*;
+        let _lock = win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        unsafe {
+            let mon = win32::primary_monitor().unwrap();
+            let area = mon.work;
+            let prev = GetForegroundWindow();
+            let window = Host(
+                CreateWindowExW(
+                    WS_EX_APPWINDOW | WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    None,
+                    WS_OVERLAPPEDWINDOW | WINDOW_STYLE(6),
+                    area.left + 70,
+                    area.top + 100,
+                    600,
+                    440,
+                    None,
+                    None,
+                    win32::hinstance(),
+                    None,
+                )
+                .unwrap(),
+            );
+            let marker = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(4),
+                120,
+                110,
+                70,
+                70,
+                window.0,
+                None,
+                win32::hinstance(),
+                None,
+            )
+            .unwrap();
+            for show in [SW_SHOWNORMAL, SW_MAXIMIZE] {
+                let _ = ShowWindow(window.0, show);
+                let _ = UpdateWindow(window.0);
+                let _ = UpdateWindow(marker);
+                std::thread::sleep(Duration::from_millis(350));
+                let mut origin = POINT::default();
+                assert!(ClientToScreen(marker, &mut origin).as_bool());
+                let sample = || {
+                    for _ in 0..4 {
+                        DwmFlush().unwrap();
+                    }
+                    let snap = backdrop::Backdrop::read(RECT {
+                        left: origin.x - 35,
+                        top: origin.y - 35,
+                        right: origin.x + 36,
+                        bottom: origin.y + 36,
+                    })
+                    .unwrap();
+                    let solid = snap.pixel(65, 65);
+                    let x = (0..71).find(|&x| snap.pixel(x, 65) == solid);
+                    let y = (0..71).find(|&y| snap.pixel(65, y) == solid);
+                    (x, y)
+                };
+                // 桌面繁忙时，等待测试窗口真正完成合成再建立基准。
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let real = (Some(35), Some(35));
+                while sample() != real && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(sample(), real);
+                for minimized in [false, true] {
+                    if minimized {
+                        let _ = ShowWindow(window.0, SW_MINIMIZE);
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    let slide = Slide::new(HWND::default(), window.0).unwrap();
+                    assert!(slide.present(!minimized, 1.0));
+                    assert_eq!(
+                        sample(),
+                        real,
+                        "show={show:?} minimized={minimized} offset={:?}",
+                        slide.incoming.source_offset
+                    );
+                }
+                let _ = ShowWindow(window.0, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(prev);
         }
     }
 
@@ -955,43 +1100,22 @@ mod tests {
                     DwmFlush().unwrap();
                 }
                 assert_eq!(pixel(50), 0xffffff);
-                let desktop = frame.behind().unwrap();
-                assert_eq!(
-                    desktop.pixel(50 + x - area.left, y + 60 - area.top),
-                    before[0]
-                );
-                // 入页与出页必须同时按整屏宽度平移，桌面边缘不能覆盖仍在屏内的旧页。
-                let incoming = if dx < 0 {
-                    area.right - area.left + dx
-                } else {
-                    dx - (area.right - area.left)
-                };
-                desktop.present(incoming).unwrap();
-                frame.present(dx).unwrap();
-                for _ in 0..3 {
-                    DwmFlush().unwrap();
+                // 录屏必须始终能读到旧页；移走后露出真实桌面，回拉则恢复整页。
+                assert!(frame.recordable());
+                for offset in [dx, 0, dx] {
+                    frame.present(offset).unwrap();
+                    for _ in 0..3 {
+                        DwmFlush().unwrap();
+                    }
+                    assert_eq!(pixel(if offset == 0 { 50 } else { sample }), 0xffffff);
+                    assert!(frame.recordable());
                 }
-                assert_eq!(pixel(sample), 0xffffff);
-                // 入页来自屏幕另一侧，按位移反推其采样点；归位后才应露出白窗下方原有的黑色。
-                let edge = if dx > 0 {
-                    dx / 2
-                } else {
-                    area.right - area.left + dx / 2
-                };
-                assert_eq!(
-                    pixel(edge + area.left - x),
-                    desktop.pixel(edge - incoming, y + 60 - area.top)
-                );
-                desktop.present(0).unwrap();
-                frame
-                    .present((area.right - area.left) * dx.signum())
-                    .unwrap();
+                frame.present(0).unwrap();
+                frame.reveal_desktop(dx < 0, None);
                 for _ in 0..3 {
                     DwmFlush().unwrap();
                 }
                 assert_eq!(pixel(50), before[0]);
-                drop(frame);
-                drop(desktop);
 
                 // 从最小化还原时，原前台交给目标也不能打断滑入。
                 let cover = backdrop::Backdrop::capture(area).unwrap();
