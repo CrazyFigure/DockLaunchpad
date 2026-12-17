@@ -83,23 +83,21 @@ pub enum Page {
     General,
     Dock,
     Topbar,
-    Launchpad,
     IconManager,
+    Launchpad,
     Gestures,
     Touchpad,
-    Appearance,
     About,
 }
 
-const NAV: [(Page, &str); 9] = [
+const NAV: [(Page, &str); 8] = [
     (Page::General, "通用"),
     (Page::Dock, "底部Dock栏"),
     (Page::Topbar, "顶部菜单栏"),
-    (Page::Launchpad, "启动台"),
     (Page::IconManager, "启动台图标管理"),
+    (Page::Launchpad, "启动台"),
     (Page::Gestures, "鼠标手势"),
     (Page::Touchpad, "触控板手势"),
-    (Page::Appearance, "外观"),
     (Page::About, "关于"),
 ];
 
@@ -155,6 +153,7 @@ enum Hit {
     Choice(Field, usize),
     Slider(Field),
     Hotkey(Field),
+    MoreSettings,
     Button(u32),
     Startup,
     DockRow(usize),
@@ -336,6 +335,8 @@ struct Dlg {
     font_tip: HFONT,
     page: Page,
     rows: Vec<Row>,
+    /// 记录各页面「更多设置」折叠区的展开状态（关闭窗口后恢复默认收起）
+    more_expanded: HashSet<Page>,
     scroll: i32,
     scroll_f: f32,
     scroll_target: f32,
@@ -495,7 +496,7 @@ impl Settings {
                 .map(|m| crate::win32::scale(m.dpi))
                 .unwrap_or(1.0);
             let mut dlg = Box::new(Dlg::new(ptr, scale, &app.config));
-            dlg.rows = pages::rows(Page::General);
+            dlg.rows = pages::rows(Page::General, false);
             dlg.rebuild_fonts();
             let s = |v: f32| (v * scale).round() as i32;
             let cw = s(880.0);
@@ -678,6 +679,7 @@ impl Dlg {
             font_tip: HFONT::default(),
             page: Page::General,
             rows: Vec::new(),
+            more_expanded: HashSet::new(),
             scroll: 0,
             scroll_f: 0.0,
             scroll_target: 0.0,
@@ -784,6 +786,10 @@ impl Dlg {
         }
     }
 
+    fn is_more_expanded(&self, page: Page) -> bool {
+        self.more_expanded.contains(&page)
+    }
+
     fn show_page(&mut self, page: Page, cfg: &Config, snap: &crate::monitor::MonitorState) {
         // 复用窗口监控快照，绘制、命中和滚动共用同一组候选。
         if page == Page::General {
@@ -798,7 +804,7 @@ impl Dlg {
             self.lp_apps.hide_search();
         }
         self.page = page;
-        self.rows = pages::rows(page);
+        self.rows = pages::rows(page, self.is_more_expanded(page));
         self.scroll = 0;
         self.scroll_f = 0.0;
         self.scroll_target = 0.0;
@@ -1257,6 +1263,13 @@ impl Dlg {
         }
         let w = (cr.right - cr.left).max(1);
         let h = (cr.bottom - cr.top).max(1);
+        self.layout_with_client(dc, w, h)
+    }
+
+    /// 根据指定客户区宽高计算完整页面布局（供真实绘制与无窗口单元测试共用）。
+    fn layout_with_client(&self, dc: HDC, w: i32, h: i32) -> Layout {
+        let w = w.max(1);
+        let h = h.max(1);
         let sidebar_w = self.px(196.0);
         let header_h = self.px(48.0);
         let close = rc(w - self.px(14.0) - self.px(28.0), (header_h - self.px(28.0)) / 2, w - self.px(14.0), (header_h + self.px(28.0)) / 2);
@@ -1279,11 +1292,9 @@ impl Dlg {
         let mut card_bot = 0;
         let (mut first, mut prev_card, mut prev_section) = (true, false, false);
         for row in &self.rows {
-            let is_card = matches!(
-                row,
-                Row::Toggle(_) | Row::Choice(_) | Row::Slider(_) | Row::Hotkey(_) | Row::Button(..) | Row::Startup
-            );
-            let starts_block = !(is_card && prev_card);
+            let is_card = is_card_row(row);
+            // 「更多设置」独立开启新卡片，「恢复本页默认设置」始终作为独立底栏卡片
+            let starts_block = !(is_card && prev_card) || matches!(row, Row::MoreToggle(_) | Row::Button(9, _));
             if starts_block && !first && !prev_section {
                 y += gap;
             }
@@ -1291,6 +1302,10 @@ impl Dlg {
             rows.push(rc(x0, y, x1, y + hgt));
             if is_card {
                 if starts_block {
+                    // 前一块也是卡片且强制分卡时，先收尾推入前一张卡片矩形，避免被新卡片覆盖丢失
+                    if let Some(t) = card_top.take() {
+                        cards.push(rc(x0, t, x1, card_bot));
+                    }
                     card_top = Some(y);
                 }
                 card_bot = y + hgt;
@@ -1549,6 +1564,7 @@ impl Dlg {
                 // 按钮之间的留白不触发操作。
                 Row::QuickActions => quick_buttons(g.row, self.scale).into_iter()
                     .find(|(_, _, r)| inside(r, x, y)).map_or(Hit::None, |(id, _, _)| Hit::Button(id)),
+                Row::MoreToggle(_) => Hit::MoreSettings,
                 Row::Button(id, _) => Hit::Button(*id),
                 Row::DockList => {
                     if let Some(b) = g.small[4] { if inside(&b, x, y) { return Hit::DockUp } }
@@ -1700,6 +1716,7 @@ impl Dlg {
                 Row::Slider(f) => v.push(Hit::Slider(*f)),
                 Row::Hotkey(f) => v.push(Hit::Hotkey(*f)),
                 Row::QuickActions => v.extend(QUICK_ACTIONS.map(|(id, _)| Hit::Button(id))),
+                Row::MoreToggle(_) => v.push(Hit::MoreSettings),
                 Row::Button(id, _) => v.push(Hit::Button(*id)),
                 Row::DockList => {
                     for h in [Hit::DockAdd, Hit::DockUp, Hit::DockDown, Hit::DockRemove, Hit::DockReset] {
@@ -1782,6 +1799,15 @@ impl Dlg {
                 }
                 .to_string(),
             ),
+            Hit::MoreSettings => (
+                g.row,
+                if self.is_more_expanded(self.page) {
+                    "点击收起更多设置"
+                } else {
+                    "点击展开更多低频或高级设置"
+                }
+                .to_string(),
+            ),
             Hit::DockUp => (g.small[4].unwrap_or(g.row), "上移选中的固定项".to_string()),
             Hit::DockDown => (g.small[3].unwrap_or(g.row), "下移选中的固定项".to_string()),
             Hit::DockRemove => (g.small[2].unwrap_or(g.row), "从 Dock 移除选中的固定项".to_string()),
@@ -1856,6 +1882,7 @@ impl Dlg {
             (Row::GestureCards, Hit::GestureCard(_)) => true,
             (Row::TouchpadCards, Hit::TouchpadCard(_)) => true,
             (Row::QuickActions, Hit::Button(b)) => QUICK_ACTIONS.iter().any(|&(id, _)| id == b),
+            (Row::MoreToggle(_), Hit::MoreSettings) => true,
             (Row::Button(id, _), Hit::Button(b)) => *id == b,
             (Row::Startup, Hit::Startup) => true,
             (Row::DockList, Hit::DockRow(_) | Hit::DockUp | Hit::DockDown | Hit::DockRemove | Hit::DockAdd | Hit::DockReset) => true,
@@ -1927,6 +1954,32 @@ impl Dlg {
                 app.suspend_hotkeys(true);
                 unsafe {
                     let _ = SetFocus(self.hwnd);
+                }
+            }
+            Hit::MoreSettings => {
+                let next = self.toggle_more();
+                if next {
+                    // 展开后若新增内容超出视口底部，自动平滑下滚展示展开区域并保证「更多设置」标题不滚出顶部
+                    let l_after = self.layout(dc, app);
+                    if let Some(more_ri) = self.rows.iter().position(|r| matches!(r, Row::MoreToggle(_))) {
+                        let header_top = l_after.rows[more_ri].top;
+                        let expand_end = self
+                            .rows
+                            .iter()
+                            .rposition(|r| !matches!(r, Row::Button(9, _)))
+                            .unwrap_or(more_ri);
+                        let expand_bottom = l_after.rows[expand_end].bottom + self.px(10.0);
+                        let overflow = expand_bottom - l_after.content.bottom;
+                        let max_up_room = (header_top - l_after.content.top).max(0);
+                        let delta = overflow.clamp(0, max_up_room);
+                        if delta > 0 {
+                            let _ = self.add_page_scroll_delta(
+                                delta as f32,
+                                l_after.max_scroll,
+                                app.config.appearance.reduce_motion,
+                            );
+                        }
+                    }
                 }
             }
             Hit::Button(id) => match id {
@@ -2119,27 +2172,32 @@ impl Dlg {
         }
     }
 
+    /// 切换当前页「更多设置」折叠状态并同步刷新可见行，返回切换后的展开状态。
+    fn toggle_more(&mut self) -> bool {
+        let next = !self.is_more_expanded(self.page);
+        if next {
+            self.more_expanded.insert(self.page);
+        } else {
+            self.more_expanded.remove(&self.page);
+        }
+        self.rows = pages::rows(self.page, next);
+        self.focus = Some(Hit::MoreSettings);
+        next
+    }
+
     fn reset_page(&mut self, app: &mut App) {
         let def = Config::default();
         let snapshot = |c: &Config| (c.dock.display_mode.clone(), c.topbar.display_mode.clone(), c.dock.enabled, c.topbar.enabled);
         let before = snapshot(&app.config);
-        for row in self.rows.clone() {
-            match row {
-                Row::Toggle(f) | Row::Choice(f) | Row::Slider(f) => f.set_from(&mut app.config, &def),
-                Row::Hotkey(f) => {
-                    if let Some(t) = f.get_text(&def) {
-                        let _ = app.assign_hotkey(hotkey_slot(f), &t);
-                    }
+        reset_page_fields(self.page, &mut app.config, &def);
+        for row in pages::all_rows(self.page) {
+            if let Row::Hotkey(f) = row {
+                if let Some(t) = f.get_text(&def) {
+                    let _ = app.assign_hotkey(hotkey_slot(f), &t);
                 }
-                _ => {}
             }
         }
         if matches!(self.page, Page::General | Page::Topbar) {
-            *self.program_list_mut(&mut app.config) = if self.page == Page::General {
-                def.general.remote_apps
-            } else {
-                def.topbar.adaptive_color_exclude
-            };
             self.exclude_scroll = 0;
         }
         if self.page == Page::General {
@@ -2189,11 +2247,35 @@ fn quick_buttons(row: RECT, scale: f32) -> [(u32, &'static str, RECT); QUICK_ACT
 }
 
 fn is_card_row(row: &Row) -> bool {
-    matches!(row, Row::Toggle(_) | Row::Choice(_) | Row::Slider(_) | Row::Hotkey(_) | Row::Button(..) | Row::Startup)
+    matches!(
+        row,
+        Row::Toggle(_)
+            | Row::Choice(_)
+            | Row::Slider(_)
+            | Row::Hotkey(_)
+            | Row::MoreToggle(_)
+            | Row::Button(..)
+            | Row::Startup
+    )
 }
 
 fn rebuild_field(f: Field) -> bool {
     matches!(f, Field::DockDisplayMode | Field::TopbarDisplayMode | Field::DockEnabled | Field::TopbarEnabled)
+}
+
+/// 按页面全量恢复除热键外的配置项与程序名单（含折叠收起在「更多设置」中的条目）。
+fn reset_page_fields(page: Page, dst: &mut Config, def: &Config) {
+    for row in pages::all_rows(page) {
+        match row {
+            Row::Toggle(f) | Row::Choice(f) | Row::Slider(f) => f.set_from(dst, def),
+            _ => {}
+        }
+    }
+    match page {
+        Page::General => dst.general.remote_apps = def.general.remote_apps.clone(),
+        Page::Topbar => dst.topbar.adaptive_color_exclude = def.topbar.adaptive_color_exclude.clone(),
+        _ => {}
+    }
 }
 
 /// macOS 系统设置风格的侧边栏彩色渐变徽章底色（上浅下深增强立体质感）。
@@ -2206,7 +2288,6 @@ fn nav_badge_colors(page: Page) -> (Rgba, Rgba) {
         Page::IconManager => (rgb(0x1AC4B8, 1.0), rgb(0x009188, 1.0)),
         Page::Gestures => (rgb(0xFFA924, 1.0), rgb(0xEB7C00, 1.0)),
         Page::Touchpad => (rgb(0x3695F5, 1.0), rgb(0x1762C4, 1.0)),
-        Page::Appearance => (rgb(0xC26AEF, 1.0), rgb(0x953AC4, 1.0)),
         Page::About => (rgb(0x46BFFA, 1.0), rgb(0x1890D4, 1.0)),
     }
 }
@@ -2286,11 +2367,6 @@ fn draw_nav_icon(sf: &mut Surface, page: Page, cx: f32, cy: f32, s: f32) {
             for (dx, dy) in [(-2.6f32, -0.9f32), (0.0f32, -1.7f32), (2.6f32, -0.9f32)] {
                 sf.fill_circle(cx + dx * s, cy + dy * s, (1.15 * s).max(0.95), white);
             }
-        }
-        Page::Appearance => {
-            // macOS 风格半填充对比度圆环
-            sf.stroke_circle(cx, cy, 5.6 * s, sw, white);
-            sf.fill_half_circle_left(cx, cy, 5.1 * s, white);
         }
         Page::About => {
             // 居中圆圈 i
@@ -2568,7 +2644,10 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
     let row = &dlg.rows[ri];
     let g = dlg.geom(dc, app, l, ri);
     let hovered = dlg.hover_row == Some(ri) && dlg.hover != Hit::None;
-    if hovered && is_card_row(row) {
+    let is_more_pressed = matches!(row, Row::MoreToggle(_)) && dlg.pressed == Hit::MoreSettings;
+    if is_more_pressed {
+        sf.fill_rrect(&inset(g.row, dlg.px(4.0)), 8.0 * s, accent_alpha(p, dlg.dark, 0.14));
+    } else if hovered && is_card_row(row) {
         sf.fill_rrect(&inset(g.row, dlg.px(4.0)), 8.0 * s, p.card_hover);
     }
     let label = |text: &str| draw_text(dc, text, dlg.font_body, &g.label, p.text, TextAlign::Left, true, false);
@@ -2695,6 +2774,10 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
                 focus_ring(dlg, sf, hit, rect, s);
             }
         }
+        Row::MoreToggle(expanded) => {
+            paint_more_toggle(dlg, sf, dc, g.row, *expanded, hovered, is_more_pressed);
+            focus_ring(dlg, sf, Hit::MoreSettings, inset(g.row, dlg.px(4.0)), s);
+        }
         Row::Button(id, text) => {
             if *id == 9 {
                 label("重置当前页设置");
@@ -2707,6 +2790,39 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
         Row::TrayList => paint_tray_list(dlg, app, sf, dc, &g),
         Row::Exclude => paint_exclude(dlg, &app.config, sf, dc, &g),
         Row::About => {}
+    }
+}
+
+/// 绘制「更多设置」可折叠开关行：左侧标题 + 右侧折叠箭头（> 收起 / v 展开）。
+fn paint_more_toggle(
+    dlg: &Dlg,
+    sf: &mut Surface,
+    dc: HDC,
+    row: RECT,
+    expanded: bool,
+    hovered: bool,
+    pressed: bool,
+) {
+    let s = dlg.scale;
+    let p = &dlg.pal;
+    let text_rc = rc(row.left + dlg.px(16.0), row.top, row.right - dlg.px(36.0), row.bottom);
+    draw_text(dc, "更多设置", dlg.font_section, &text_rc, p.text, TextAlign::Left, true, false);
+    let cx = row.right as f32 - 22.0 * s;
+    let cy = (row.top + row.bottom) as f32 * 0.5;
+    let sw = (1.6 * s).max(1.1);
+    let arrow_col = if expanded {
+        p.accent
+    } else if hovered || pressed {
+        p.text
+    } else {
+        p.text_secondary
+    };
+    if expanded {
+        sf.thick_line(cx - 3.6 * s, cy - 1.6 * s, cx, cy + 2.2 * s, sw, arrow_col);
+        sf.thick_line(cx, cy + 2.2 * s, cx + 3.6 * s, cy - 1.6 * s, sw, arrow_col);
+    } else {
+        sf.thick_line(cx - 1.6 * s, cy - 3.6 * s, cx + 2.2 * s, cy, sw, arrow_col);
+        sf.thick_line(cx + 2.2 * s, cy, cx - 1.6 * s, cy + 3.6 * s, sw, arrow_col);
     }
 }
 
@@ -3651,10 +3767,17 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 if was_slider_drag {
                     app.persist();
+                    dlg.update_tip(&l, app, dc, hit);
                 } else if !was_scrollbar_drag && pressed != Hit::None && pressed == hit {
                     dlg.activate(app, hit, dc, &l, 0);
+                    // 激活后行结构可能变化（如展开/收起「更多设置」或切换标签页），重新计算布局再更新悬停与提示
+                    let l_after = dlg.layout(dc, app);
+                    let hit_after = dlg.hit_test(&l_after, dc, app, x, y);
+                    dlg.hover = hit_after;
+                    dlg.update_tip(&l_after, app, dc, hit_after);
+                } else {
+                    dlg.update_tip(&l, app, dc, hit);
                 }
-                dlg.update_tip(&l, app, dc, hit);
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
@@ -3744,6 +3867,7 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     if let Some(h) = dlg.focus {
                         dlg.hover_row = dlg.hit_row(h);
                         dlg.activate(app, h, dc, &l, 0);
+                        dlg.hover_row = dlg.hit_row(h);
                     }
                 } else if is(VK_PRIOR) || is(VK_NEXT) {
                     let reduce = app.config.appearance.reduce_motion;
@@ -3822,6 +3946,11 @@ mod tests {
         let mut cfg = Config::default();
         let mut dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
         dlg.show_page(Page::General, &cfg, &Default::default());
+        // 远控适配默认收起在「更多设置」中；展开后可见且独立于顶栏取色排除名单。
+        assert!(!dlg.rows.contains(&Row::Exclude));
+        assert!(dlg.rows.contains(&Row::MoreToggle(false)));
+        dlg.more_expanded.insert(Page::General);
+        dlg.show_page(Page::General, &cfg, &Default::default());
         assert!(dlg.rows.contains(&Row::Exclude));
         assert!(dlg.program_list(&cfg).iter().any(|n| n == "wujie.exe"));
         dlg.program_list_mut(&mut cfg).clear();
@@ -3840,7 +3969,7 @@ mod tests {
             let mut dlg = Dlg::new(std::ptr::null_mut(), scale, &Config::default());
             dlg.rebuild_fonts();
             assert!(dlg.target.ensure(1, 1));
-            let rows = pages::rows(Page::Touchpad);
+            let rows = pages::rows(Page::Touchpad, false);
             assert_eq!(rows.first(), Some(&Row::Toggle(Field::Touchpad)));
             assert!(rows.contains(&Row::Toggle(Field::GestureSpaces)));
             assert!(rows.contains(&Row::Toggle(Field::GesturesSwapLr)));
@@ -3899,7 +4028,7 @@ mod tests {
                     assert!(h > 0 && h <= dlg.px(24.0));
                 }
             }
-            let page_rows = pages::rows(Page::Gestures);
+            let page_rows = pages::rows(Page::Gestures, false);
             let total_h: i32 = page_rows.iter().map(|r| dlg.row_height(dlg.dc(), r, dlg.px(638.0)) + dlg.px(4.0)).sum();
             assert!(total_h <= dlg.px(544.0), "scale={scale}, total_h={total_h}");
             dlg.destroy_fonts();
@@ -3947,16 +4076,147 @@ mod tests {
 
     #[test]
     fn pages_cover_all_documented_rows() {
-        for page in [Page::General, Page::Dock, Page::Topbar, Page::Launchpad, Page::Gestures, Page::Touchpad, Page::Appearance] {
-            assert!(!pages::rows(page).is_empty());
+        for page in [Page::General, Page::Dock, Page::Topbar, Page::Launchpad, Page::Gestures, Page::Touchpad] {
+            assert!(!pages::rows(page, false).is_empty());
         }
-        assert!(pages::rows(Page::General).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyRestore))));
-        assert!(pages::rows(Page::General).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyLaunchpad))));
-        assert!(pages::rows(Page::Gestures).iter().any(|r| matches!(r, Row::GestureCards)));
-        assert_eq!(pages::rows(Page::About), vec![Row::About]);
+        assert!(pages::rows(Page::General, false).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyRestore))));
+        assert!(pages::rows(Page::General, false).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyLaunchpad))));
+        assert!(pages::rows(Page::Gestures, false).iter().any(|r| matches!(r, Row::GestureCards)));
+        assert_eq!(pages::rows(Page::About, false), vec![Row::About]);
     }
 
-    // 从图标管理返回时，三个快捷动作应共享一行，恢复默认独占下一行。
+    // 外观设置已合并进通用页，且低频项默认收起在「更多设置」中；展开后全部配置项可见且可重置。
+    #[test]
+    fn general_merges_appearance_and_collapses_low_frequency_items() {
+        let collapsed = pages::rows(Page::General, false);
+        assert!(collapsed.contains(&Row::Section("启动与任务栏")));
+        assert!(collapsed.contains(&Row::Section("外观")));
+        assert!(collapsed.contains(&Row::Section("全局快捷键")));
+        assert!(collapsed.contains(&Row::MoreToggle(false)));
+        assert!(!collapsed.contains(&Row::Exclude));
+        assert!(!collapsed.contains(&Row::Toggle(Field::ElevateAdmin)));
+        assert!(!collapsed.contains(&Row::Toggle(Field::ReduceMotion)));
+
+        for field in [Field::Theme, Field::AccentColor, Field::DockMaterial, Field::Opacity, Field::DockRadius] {
+            assert!(collapsed.contains(&Row::Choice(field)), "外观选项 {field:?} 应直接展示在通用页中");
+        }
+        // 外观区块应位于「启动与任务栏」之后、「全局快捷键」之前
+        let pos = |target: Row| collapsed.iter().position(|r| *r == target).unwrap();
+        assert!(pos(Row::Section("启动与任务栏")) < pos(Row::Section("外观")));
+        assert!(pos(Row::Section("外观")) < pos(Row::Section("全局快捷键")));
+        assert!(pos(Row::Choice(Field::Theme)) < pos(Row::Choice(Field::AccentColor)));
+        assert!(pos(Row::Choice(Field::DockMaterial)) < pos(Row::Choice(Field::Opacity)));
+        assert!(pos(Row::Section("全局快捷键")) < pos(Row::MoreToggle(false)));
+        assert!(pos(Row::MoreToggle(false)) < pos(Row::Button(9, "恢复本页默认设置")));
+
+        let expanded = pages::rows(Page::General, true);
+        assert!(expanded.contains(&Row::MoreToggle(true)));
+        assert!(expanded.contains(&Row::Toggle(Field::ElevateAdmin)));
+        assert!(expanded.contains(&Row::Toggle(Field::ReduceMotion)));
+        assert!(expanded.contains(&Row::Section("远程控制适配")));
+        assert!(expanded.contains(&Row::Exclude));
+
+        // 验证全量重置清单覆盖折叠区字段
+        let all = pages::all_rows(Page::General);
+        assert_eq!(all, expanded);
+        assert!(all.contains(&Row::Toggle(Field::ReduceMotion)));
+        assert!(all.contains(&Row::Toggle(Field::ElevateAdmin)));
+    }
+
+    // 确认各带「更多设置」的页面默认收起且可独立展开，「更多设置」与底部恢复默认各自独立成卡，且折叠状态下仍可全量重置。
+    #[test]
+    fn more_settings_defaults_collapsed_and_card_blocks_stay_separate() {
+        let mut cfg = Config::default();
+        let mut dlg = Dlg::new(std::ptr::null_mut(), 1.0, &cfg);
+        assert!(dlg.target.ensure(880, 620));
+        dlg.rebuild_fonts();
+
+        for page in [Page::General, Page::Dock, Page::Topbar, Page::Launchpad] {
+            dlg.show_page(page, &cfg, &Default::default());
+            assert!(dlg.rows.contains(&Row::MoreToggle(false)), "{page:?} 默认应收起更多设置");
+            let l_collapsed = dlg.layout_with_client(dlg.dc(), 880, 620);
+            let more_ri = dlg.rows.iter().position(|r| matches!(r, Row::MoreToggle(false))).unwrap();
+            let reset_ri = dlg.rows.iter().position(|r| matches!(r, Row::Button(9, _))).unwrap();
+            let more_rc = l_collapsed.rows[more_ri];
+            let reset_rc = l_collapsed.rows[reset_ri];
+            assert!(l_collapsed.cards.contains(&more_rc), "{page:?} 收起态「更多设置」应独立成卡");
+            assert!(l_collapsed.cards.contains(&reset_rc), "{page:?} 底栏恢复默认按钮应独立成卡");
+            if page == Page::General {
+                let hk_start = dlg.rows.iter().position(|r| matches!(r, Row::Hotkey(Field::HotkeyLaunchpad))).unwrap();
+                let hk_end = dlg.rows.iter().position(|r| matches!(r, Row::Hotkey(Field::HotkeyRestore))).unwrap();
+                let hk_card = rc(
+                    l_collapsed.rows[hk_start].left,
+                    l_collapsed.rows[hk_start].top,
+                    l_collapsed.rows[hk_end].right,
+                    l_collapsed.rows[hk_end].bottom,
+                );
+                assert!(l_collapsed.cards.contains(&hk_card), "全局快捷键卡片不应被后续更多设置覆盖或合并");
+            }
+            if page == Page::Launchpad {
+                assert_eq!(l_collapsed.max_scroll, 0, "启动台主设置收起低频项后应单屏完整显示");
+            }
+
+            // 验证「更多设置」行在普通/悬停/按下与展开态均可正常绘制，且不触发异常
+            for (expanded, hovered, pressed) in [
+                (false, false, false),
+                (false, true, false),
+                (false, true, true),
+                (true, false, false),
+                (true, true, false),
+            ] {
+                let mut sf = dlg.target.surface().unwrap();
+                sf.clear(dlg.pal.card);
+                paint_more_toggle(&dlg, &mut sf, dlg.dc(), more_rc, expanded, hovered, pressed);
+            }
+
+            // 展开后应显示 Row::MoreToggle(true)，且底栏恢复默认按钮仍不与展开项粘连
+            assert!(dlg.toggle_more());
+            assert!(dlg.rows.contains(&Row::MoreToggle(true)));
+            let l_expanded = dlg.layout_with_client(dlg.dc(), 880, 620);
+            let reset_exp_ri = dlg.rows.iter().position(|r| matches!(r, Row::Button(9, _))).unwrap();
+            let reset_exp_rc = l_expanded.rows[reset_exp_ri];
+            assert!(l_expanded.cards.contains(&reset_exp_rc), "{page:?} 展开态恢复默认按钮仍应独立成卡");
+
+            // 再次点击应重新收起，且切换标签页之间互不干扰
+            assert!(!dlg.toggle_more());
+            assert!(dlg.rows.contains(&Row::MoreToggle(false)));
+        }
+
+        // 验证即使「更多设置」处于收起状态，重置当前页仍能恢复折叠区内的配置项
+        cfg.general.elevate_for_admin_windows = true;
+        cfg.general.remote_apps.clear();
+        cfg.appearance.reduce_motion = true;
+        cfg.appearance.theme = "dark".into();
+        cfg.dock.trigger_edge_px = 10;
+        cfg.dock.show_delay_ms = 0;
+        cfg.topbar.color_transition_ms = 300;
+        cfg.topbar.adaptive_color_exclude.push("demo.exe".into());
+        cfg.launchpad.scan_interval_secs = 0;
+
+        reset_page_fields(Page::General, &mut cfg, &Config::default());
+        assert!(!cfg.general.elevate_for_admin_windows);
+        assert!(!cfg.general.remote_apps.is_empty());
+        assert!(!cfg.appearance.reduce_motion);
+        assert_eq!(cfg.appearance.theme, "system");
+        // 仅重置当前页，不能波及其他标签页配置
+        assert_eq!(cfg.dock.trigger_edge_px, 10);
+        assert_eq!(cfg.dock.show_delay_ms, 0);
+
+        reset_page_fields(Page::Dock, &mut cfg, &Config::default());
+        assert_eq!(cfg.dock.trigger_edge_px, 2);
+        assert_eq!(cfg.dock.show_delay_ms, Config::default().dock.show_delay_ms);
+
+        reset_page_fields(Page::Topbar, &mut cfg, &Config::default());
+        assert_eq!(cfg.topbar.color_transition_ms, Config::default().topbar.color_transition_ms);
+        assert!(cfg.topbar.adaptive_color_exclude.is_empty());
+
+        reset_page_fields(Page::Launchpad, &mut cfg, &Config::default());
+        assert_eq!(cfg.launchpad.scan_interval_secs, Config::default().launchpad.scan_interval_secs);
+
+        dlg.dispose();
+    }
+
+    // 从图标管理返回时，三个快捷动作应共享一行，恢复默认独占底部独立一行。
     #[test]
     fn launchpad_actions_survive_page_switch() {
         let cfg = Config::default();
@@ -3965,10 +4225,15 @@ mod tests {
         assert!(dlg.rows.is_empty());
         dlg.show_page(Page::Launchpad, &cfg, &Default::default());
         let row = dlg.rows.iter().position(|r| *r == Row::QuickActions).unwrap();
+        let more_row = dlg.rows.iter().position(|r| matches!(r, Row::MoreToggle(false))).unwrap();
+        let reset_row = dlg.rows.iter().position(|r| *r == Row::Button(9, "恢复本页默认设置")).unwrap();
         for id in [10, 11, 12] {
             assert_eq!(dlg.hit_row(Hit::Button(id)), Some(row));
         }
-        assert_eq!(dlg.hit_row(Hit::Button(9)), Some(row + 1));
+        assert_eq!(dlg.hit_row(Hit::MoreSettings), Some(more_row));
+        assert_eq!(dlg.hit_row(Hit::Button(9)), Some(reset_row));
+        assert_eq!(more_row, row + 1);
+        assert_eq!(reset_row, more_row + 1);
     }
 
     // 非整数缩放时允许列宽相差一个物理像素，按钮间隙必须保持一致。
@@ -4004,17 +4269,18 @@ mod tests {
 
     #[test]
     fn nav_tabs_use_expected_labels() {
+        assert_eq!(NAV.len(), 8);
         assert_eq!(Page::General.title(), "通用");
         assert_eq!(Page::Dock.title(), "底部Dock栏");
         assert_eq!(Page::Topbar.title(), "顶部菜单栏");
-        assert_eq!(Page::Launchpad.title(), "启动台");
         assert_eq!(Page::IconManager.title(), "启动台图标管理");
-        assert!(NAV.windows(2).any(|pair| pair[0].0 == Page::Launchpad && pair[1].0 == Page::IconManager));
+        assert_eq!(Page::Launchpad.title(), "启动台");
+        assert!(NAV.windows(2).any(|pair| pair[0].0 == Page::IconManager && pair[1].0 == Page::Launchpad));
         assert_eq!(Page::Gestures.title(), "鼠标手势");
-        assert_eq!(Page::Appearance.title(), "外观");
         assert_eq!(Page::About.title(), "关于");
         assert!(NAV.iter().any(|(p, t)| *p == Page::Launchpad && *t == "启动台"));
         assert!(NAV.iter().any(|(p, t)| *p == Page::Gestures && *t == "鼠标手势"));
+        assert!(!NAV.iter().any(|(_, t)| *t == "外观"));
     }
 
     #[test]

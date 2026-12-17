@@ -1,4 +1,4 @@
-//! 配置字段描述：标题、提示、读写与取值范围（7 标签页设置的数据驱动模型）。
+//! 配置字段描述：标题、提示、读写与取值范围（6 个可配置标签页的数据驱动模型）。
 
 use crate::config::{
     clamp_gesture_threshold, snap_icon_size_dp, snap_scan_interval_secs, Config,

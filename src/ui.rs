@@ -1403,6 +1403,7 @@ impl Surface {
     }
 
     /// 抗锯齿填充左半圆（用于外观对比度图标）。
+    #[allow(dead_code)]
     pub fn fill_half_circle_left(&mut self, cx: f32, cy: f32, radius: f32, c: Rgba) {
         if c.3 <= 0.001 || radius <= 0.0 {
             return;
