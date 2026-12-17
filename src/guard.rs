@@ -64,12 +64,24 @@ impl Heartbeat {
 enum Reason {
     /// 主进程正常退出（恢复记录已被主进程清除）
     CleanExit,
+    /// 主进程已正常退出，Explorer 的恢复操作尚未完成。
+    PendingRestore,
     /// 主进程异常退出
     Crash,
     /// 心跳超时
     Hang,
     /// 用户触发紧急恢复快捷键
     Hotkey,
+}
+
+/// 任务栏残留记录也可能是正常退出时的主动交接。卡死和紧急热键仍独立处理。
+fn exit_reason(pending: Option<bool>, has_promotions: bool) -> Reason {
+    match pending {
+        Some(true) => Reason::PendingRestore,
+        Some(false) => Reason::Crash,
+        None if has_promotions => Reason::Crash,
+        None => Reason::CleanExit,
+    }
 }
 
 struct GuardCtx {
@@ -157,14 +169,9 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                 break Reason::Hotkey;
             }
             if r == WAIT_OBJECT_0 {
-                // 主进程句柄 signaled：进程已退出，仅当任一恢复记录仍属于本父进程时视为异常崩溃
-                let has_taskbar_rec = RecoveryRecord::load(&store).is_some_and(|rec| rec.main_pid == parent_pid);
-                let has_promo_rec = crate::topbar::tray_registry::has_promotion_recovery_for_pid(&store, parent_pid);
-                break if has_taskbar_rec || has_promo_rec {
-                    Reason::Crash
-                } else {
-                    Reason::CleanExit
-                };
+                let pending = RecoveryRecord::load(&store).filter(|rec| rec.main_pid == parent_pid)
+                    .map(|rec| rec.exit_restore_pending);
+                break exit_reason(pending, crate::topbar::tray_registry::has_promotion_recovery_for_pid(&store, parent_pid));
             }
             if heartbeat.is_some() && r == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 // 心跳到达，重置计时
@@ -180,16 +187,24 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
         crate::touchpad::recover(Some(parent_pid));
         match reason {
             Reason::CleanExit => 0,
-            Reason::Crash | Reason::Hang | Reason::Hotkey => {
+            Reason::PendingRestore | Reason::Crash | Reason::Hang | Reason::Hotkey => {
                 crate::topbar::tray_registry::recover_promotions_for_pid(&store, parent_pid);
                 let rec = RecoveryRecord::load(&store).filter(|rec| rec.main_pid == parent_pid);
                 match rec {
                     Some(mut rec) => {
-                        rec.abnormal_pause = true;
-                        rec.save(&store);
+                        if reason != Reason::PendingRestore {
+                            rec.abnormal_pause = true;
+                            rec.save(&store);
+                        }
                         if !rec.restore() {
                             crate::log::log("guard: Windows 任务栏尚未完成恢复，保留记录");
                             return 1;
+                        }
+                        // 恢复耗时期间可能已有新实例接管，不能清除新会话的记录。
+                        if reason == Reason::PendingRestore && !rec.abnormal_pause
+                            && RecoveryRecord::load(&store).is_some_and(|current| current.session_id == rec.session_id)
+                        {
+                            RecoveryRecord::clear(&store);
                         }
                         crate::log::log(&format!("guard: 触发任务栏恢复 ({reason:?})"));
                         if reason == Reason::Hang {
@@ -233,4 +248,18 @@ unsafe extern "system" fn guard_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    #[test]
+    fn normal_restore_handoff_does_not_trigger_crash_pause() {
+        assert_eq!(exit_reason(Some(true), false), Reason::PendingRestore);
+        assert_eq!(exit_reason(Some(true), true), Reason::PendingRestore);
+        assert_eq!(exit_reason(Some(false), false), Reason::Crash);
+        assert_eq!(exit_reason(None, true), Reason::Crash);
+        assert_eq!(exit_reason(None, false), Reason::CleanExit);
+    }
 }

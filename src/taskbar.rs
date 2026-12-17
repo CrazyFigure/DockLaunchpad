@@ -84,6 +84,9 @@ pub struct RecoveryRecord {
     pub hidden_at_unix: u64,
     #[serde(default)]
     pub abnormal_pause: bool,
+    /// 正常退出已执行恢复，但 Explorer 尚未完成布局，交由守护进程继续核验。
+    #[serde(default)]
+    pub exit_restore_pending: bool,
 }
 
 /// 保存副屏任务栏可恢复的原始区域，以及 WinDock 是否拥有新增的分层样式。
@@ -341,47 +344,73 @@ fn notify_area_width(tray: HWND) -> Option<i32> {
     full_window_region(notify).map(|r| r.right).filter(|&width| width > 0)
 }
 
-/// 隐藏期间托盘和应用按钮可能挤满主屏，空间释放后 Explorer 仍沿用紧凑布局。
-/// 只让 XAML 内容重新测量一次宽松布局，再按实际可用宽度排版，由系统决定最终图标大小。
-fn refresh_primary_buttons(tray: HWND, previous_width: Option<i32>) {
-    unsafe {
-        let Ok(start) = FindWindowExW(tray, None, w!("Start"), None) else { return };
-        if !full_window_region(start).is_some_and(compact_buttons) {
-            return;
+/// Explorer 可能先显示常规按钮，随后才应用旧的紧凑布局。连续观察通知区和按钮，
+/// 宽度稳定后再触发测量。允许子窗迟到或重建，限制重排次数，保留系统主动选择的小图标。
+fn refresh_primary_buttons(tray: HWND, previous_width: Option<i32>) -> bool {
+    let pid = window_pid(tray);
+    let mut last = None;
+    let mut stable = 0;
+    let mut attempts = 0;
+    for tick in 1..=20 {
+        std::thread::sleep(Duration::from_millis(50));
+        if window_pid(tray) != pid {
+            return true;
         }
-        // 等通知区缩小且连续两次读数稳定。没有临时提升或宽度未变时，最多额外等待半秒。
-        if let Some(before) = previous_width {
-            let mut last = notify_area_width(tray);
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(50));
-                if !full_window_region(start).is_some_and(compact_buttons) {
-                    return;
-                }
-                let Some(width) = notify_area_width(tray) else { break };
-                if width < before && last == Some(width) {
-                    break;
-                }
-                last = Some(width);
+        let width = notify_area_width(tray);
+        let Some((start, rect)) = unsafe { FindWindowExW(tray, None, w!("Start"), None) }.ok()
+            .and_then(|start| full_window_region(start).map(|rect| (start, rect)))
+            .filter(|(_, r)| r.right > 0 && r.bottom > 0) else {
+            stable = 0;
+            continue;
+        };
+        let sample = (width, rect.right, rect.bottom);
+        stable = if last == Some(sample) { stable + 1 } else { 1 };
+        last = Some(sample);
+        if stable < 3 {
+            continue;
+        }
+        if !compact_buttons(rect) {
+            if tick >= 6 {
+                return true;
             }
+        } else if (width.zip(previous_width).is_some_and(|(now, before)| now < before) || tick >= 10) && attempts < 2 {
+            if remeasure_primary_buttons(tray, start) {
+                attempts += 1;
+            }
+            stable = 0;
         }
+    }
+    false
+}
+
+/// 只调整 XAML 子窗。异步扩宽后先确认实际尺寸，避免 Explorer 忙时把扩宽与归位合并。
+fn remeasure_primary_buttons(tray: HWND, start: HWND) -> bool {
+    unsafe {
         let Ok(content) = FindWindowExW(tray, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
-            else { return };
+            else { return false };
         let pid = window_pid(tray);
         let mut client = RECT::default();
         if window_pid(content) != pid || GetClientRect(tray, &mut client).is_err()
             || client.right <= client.bottom || client.bottom <= 0 || full_window_region(content) != Some(client)
             || !crate::win32::window_responsive(content, 80)
         {
-            return;
+            return false;
         }
         // 留出从紧凑按钮恢复到常规按钮的宽度差。只调整内容子窗，不改变任务栏和工作区。
         let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         let width = client.right + client.right / 2;
         if SetWindowPos(content, None, 0, 0, width, client.bottom, flags).is_err() {
-            return;
+            return false;
         }
         // 同一帧内连续改宽会合并为一次布局。若此时发生切屏，按最新客户区归位。
-        std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(25));
+            if full_window_region(content).is_some_and(|r| r.right == width)
+                && full_window_region(start).is_some_and(|r| !compact_buttons(r))
+            {
+                break;
+            }
+        }
         if window_pid(content) == pid && window_pid(tray) == pid {
             let mut current = RECT::default();
             if GetClientRect(tray, &mut current).is_ok() && current.right > 0 && current.bottom > 0 {
@@ -395,8 +424,10 @@ fn refresh_primary_buttons(tray: HWND, previous_width: Option<i32>) {
                         break;
                     }
                 }
+                return true;
             }
         }
+        false
     }
 }
 
@@ -650,15 +681,18 @@ impl RecoveryRecord {
                     ready &= secondary_in_place(hwnd, &crate::win32::all_monitors());
                 }
             }
-            if ready && ready_last_check {
+            // 副屏归位超时也不能跳过主屏按钮恢复，未完成的屏幕仍保留记录重试。
+            let restored = ready && ready_last_check;
+            if restored || Instant::now() >= deadline {
                 // 必须在任务栏切回原有显示状态、通知区释放空间后再触发布局。
                 if let Some(tray) = primary.filter(|&hwnd| window_pid(hwnd) == self.explorer_pid) {
-                    refresh_primary_buttons(tray, notify_width);
+                    // 主进程释放托盘资源后，通知区可能再次缩小。仍为紧凑布局时交给守护进程
+                    // 最后核验一次，不能因系统本来就需要小图标而在下次启动暂停隐藏。
+                    if !refresh_primary_buttons(tray, notify_width) && is_exiting() {
+                        return false;
+                    }
                 }
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
+                return restored;
             }
             ready_last_check = ready;
         }
@@ -816,8 +850,17 @@ impl TaskbarController {
             && already_hidden != self.temp_show
         {
             // Explorer 更新窗口区域时可能没有发显示事件，依托低频校对补回遮蔽区域。
-            for clip in clipped {
-                clip.apply(true);
+            // 异步隐藏可能未生效，也可能漏掉显示事件。复用防回弹的借用检查和熔断。
+            if already_hidden {
+                for hwnd in bars {
+                    if wanted.contains(&(hwnd.0 as isize)) {
+                        if is_visible(hwnd) {
+                            self.run_rehide(hwnd);
+                        } else if let Some(clip) = clipped.iter().find(|clip| clip.hwnd == hwnd.0 as isize) {
+                            clip.apply(true);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -833,6 +876,7 @@ impl TaskbarController {
             secondary_clips: clipped.clone(),
             hidden_at_unix: now_unix(),
             abnormal_pause: false,
+            exit_restore_pending: false,
         };
         // 先落盘新旧所有权并集，守护进程可以恢复区域、分层样式和全局设置。
         record.hidden_hwnds.extend_from_slice(&old_bars);
@@ -893,10 +937,17 @@ impl TaskbarController {
         // 必须先交出隐藏所有权：`end_tray_peek` 与后台线程的迟到隐藏都不得再把任务栏藏起来。
         HIDE_ALLOWED.store(false, Ordering::SeqCst);
         self.end_tray_peek();
-        if let Some(rec) = self.record.take().or_else(|| RecoveryRecord::load(&self.store)) {
+        if let Some(mut rec) = self.record.take().or_else(|| RecoveryRecord::load(&self.store)) {
             if rec.restore() {
                 RecoveryRecord::clear(&self.store);
             } else {
+                // 只有正常退出时的超时才属于交接，运行中的恢复失败仍按原安全策略处理。
+                if is_exiting() {
+                    rec.exit_restore_pending = true;
+                    if !rec.save(&self.store) {
+                        log::log("任务栏恢复交接记录写入失败");
+                    }
+                }
                 self.record = Some(rec);
                 log::log("Windows 任务栏尚未完成恢复，保留恢复记录以便重试");
             }
@@ -1047,6 +1098,7 @@ mod tests {
             "original_autohide_state":0, "hidden_hwnds":[56], "hidden_at_unix":78
         }"#).unwrap();
         assert!(record.restore_autohide);
+        assert!(!record.exit_restore_pending);
         assert!(record.secondary_clips.is_empty());
         let clip: SecondaryClip = serde_json::from_str(r#"{"hwnd":56,"full_region":true}"#).unwrap();
         assert!(!clip.added_layer);
