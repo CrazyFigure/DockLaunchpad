@@ -1210,6 +1210,12 @@ pub(crate) fn is_space_window(hwnd: HWND, expanded: bool) -> bool {
     is_app_window_kind(hwnd, &class_name(hwnd), expanded)
 }
 
+/// 自绘主窗可能只保留最小化按钮。仍需通过上层的标题、所有者及工具窗检查。
+fn has_app_window_style(style: u32, ex: u32) -> bool {
+    style & (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX).0 != 0
+        || ex & WS_EX_APPWINDOW.0 != 0
+}
+
 fn is_app_window_kind(hwnd: HWND, class: &str, expanded: bool) -> bool {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -1230,11 +1236,7 @@ fn is_app_window_kind(hwnd: HWND, class: &str, expanded: bool) -> bool {
         }
         // 必须有标题且为可切换窗口
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if !expanded && style & WS_CAPTION.0 == 0
-            && style & WS_SYSMENU.0 == 0
-            && style & WS_THICKFRAME.0 == 0
-            && (ex & WS_EX_APPWINDOW.0 == 0)
-        {
+        if !expanded && !has_app_window_style(style, ex) {
             return false;
         }
         !window_text(hwnd).trim().is_empty()
@@ -1629,6 +1631,18 @@ pub fn snapshot() -> MonitorState {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// 商店下载的安装程序可能只有纯数字分段文件名。仅在名称回退到这种文件名时使用窗口标题。
+fn running_label(name: &str, exe: &str, title: &str) -> String {
+    if name.contains('-') && name.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && Path::new(exe).file_stem().is_some_and(|stem| stem == name)
+    {
+        if let Some(label) = title_fallback(title) {
+            return label;
+        }
+    }
+    name.to_owned()
+}
+
 /// 按进程映像归并运行中的应用（按窗口句柄稳定顺序）。
 pub fn running_apps() -> Vec<RuntimeApp> {
     let snap = snapshot();
@@ -1642,7 +1656,7 @@ pub fn running_apps() -> Vec<RuntimeApp> {
         } else {
             apps.push(RuntimeApp {
                 key: w.exe.clone(),
-                label: w.display_name.clone(),
+                label: running_label(&w.display_name, &w.exe, &w.title),
                 exe: if w.exe_raw.is_empty() { w.exe.clone() } else { w.exe_raw.clone() },
                 windows: vec![w],
             });
@@ -1777,6 +1791,22 @@ pub fn foreground_monitor() -> Option<MonitorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 联想应用商店最小化、无界趣连安装窗正常显示时的实测样式。
+    #[test]
+    fn custom_main_windows_keep_minimize_box_without_system_chrome() {
+        assert!(has_app_window_style(0xb4020000, 0));
+        assert!(has_app_window_style(0x96030000, WS_EX_LAYERED.0));
+        assert!(!has_app_window_style(WS_POPUP.0, WS_EX_LAYERED.0));
+    }
+
+    #[test]
+    fn numbered_installer_uses_title_only_for_filename_fallback() {
+        let exe = r"c:\downloads\4140-20261217-1797474269858.exe";
+        assert_eq!(running_label("4140-20261217-1797474269858", exe, "无界趣连"), "无界趣连");
+        assert_eq!(running_label("安装助手", exe, "无界趣连"), "安装助手");
+        assert_eq!(running_label("editor", "editor.exe", "文档"), "editor");
+    }
 
     #[test]
     fn system_names_and_host_cleanup() {

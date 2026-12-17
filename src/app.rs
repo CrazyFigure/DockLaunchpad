@@ -4290,7 +4290,19 @@ impl App {
         let result = *unsafe { Box::from_raw(lparam as *mut IconResult) };
         if let Some(px) = result.pixels {
             self.icons.insert(&result.key, result.size, px, result.w, result.h, crate::dock::icons::current_generation());
-            self.ensure_frame();
+            // 静止时帧定时器只绘制脏窗口。所有引用该图标的屏幕都要替换占位图。
+            let mut redraw = false;
+            for dock in &mut self.docks {
+                if dock.entries.apps.iter().any(|entry| entry.icon_key == result.key)
+                    || dock.entries.right.iter().any(|entry| entry.icon_key == result.key)
+                {
+                    dock.dirty = true;
+                    redraw = true;
+                }
+            }
+            if redraw {
+                self.ensure_frame();
+            }
             // 收纳浮层不一定仍在动画，应用静态图标提取完成后主动替换已显示的占位。
             if self.topbars.first().is_some_and(|bar| bar.tray_items.iter()
                 .any(|item| item.app_icon_key.as_deref() == Some(result.key.as_str())))
@@ -6035,6 +6047,11 @@ impl App {
                 }
             }
         }
+        // 启动采样可能阻塞于 Explorer。右键没有左键的排队计时，直接撤销采样借用，
+        // 旧回包由 on_tray_refresh 按取消信号过滤。原生点击之间仍串行，避免重复派发。
+        if right {
+            self.interrupt_tray_refresh_for_menu();
+        }
         if let Some(work) = &mut self.tray_work {
             // 在途工作已卡死时不再排队等待：强制收尾后立即派发本次点击。
             if work.elapsed() >= TRAY_WORK_TIMEOUT {
@@ -6185,6 +6202,13 @@ impl App {
         }
     }
 
+    /// 菜单优先于图标采样，不能强行接管仍在派发输入的点击线程。
+    fn interrupt_tray_refresh_for_menu(&mut self) {
+        if matches!(self.tray_work, Some(TrayWork::Refresh { .. })) {
+            let _ = self.force_finish_tray_work();
+        }
+    }
+
     /// 强制收尾卡死的在途托盘工作：取消、隐藏遮罩与被借用的任务栏、复位状态并放行排队点击。
     ///
     /// 后台线程被 Explorer 的跨进程调用拖住时不会返回，`tray_work` 永远不复位，
@@ -6196,7 +6220,7 @@ impl App {
         self.sync_overlay_hooks();
         self.taskbar.end_tray_peek();
         self.hide_tray_covers();
-        crate::log::log("托盘看门狗: 已取消在途工作并收回任务栏借用");
+        crate::log::log("托盘: 已取消在途工作并收回任务栏借用");
         queued
     }
 
@@ -8730,6 +8754,53 @@ pub(crate) mod tests {
         }
         let mut guard = Cleanup(app);
         check(&mut guard.0);
+    }
+
+    /// 展开区与固定区均可能撞上首次采样。旧采样迟到时不能收回新点击的任务栏。
+    #[test]
+    fn startup_tray_menu_preempts_sampling_and_ignores_late_results() {
+        with_test_dock(|app| {
+            for is_popover in [true, false] {
+                let old = Arc::new(CancelSignal::for_explicit_capture());
+                app.tray_work = Some(TrayWork::Refresh {
+                    cancel: old.clone(), reading_overflow: false, queued_click: None, started_at: Instant::now(),
+                });
+                app.interrupt_tray_refresh_for_menu();
+                assert!(old.is_canceled() && app.tray_work.is_none());
+                let current = Arc::new(CancelSignal::new());
+                app.tray_work = Some(TrayWork::Click {
+                    cancel: current.clone(), right: true, screen: POINT::default(), anchor: Some(RECT::default()),
+                    owner: app.hwnd, is_popover, dock_open: None, input_sequence: None,
+                    queued_click: None, started_at: Instant::now(),
+                });
+                app.on_tray_refresh((old, TraySnapshot::default()));
+                app.interrupt_tray_refresh_for_menu();
+                assert!(Arc::ptr_eq(app.tray_work.as_ref().unwrap().signal(), &current));
+                assert!(!current.is_canceled());
+            }
+        });
+    }
+
+    /// 先停表再投递后台像素，不依赖鼠标事件触发下一帧。
+    #[test]
+    fn idle_dock_redraws_when_its_icon_arrives() {
+        with_test_dock(|app| {
+            app.docks[0].entries.apps[0].icon_key = "idle.exe".into();
+            app.docks[0].dirty = false;
+            let deliver = |app: &mut App, key: &str| {
+                let size = DOCK_ICON_SRC_SIZE;
+                let result = IconResult {
+                    key: key.into(), size, w: size, h: size,
+                    pixels: Some(Arc::new(vec![255; (size * size * 4) as usize])),
+                };
+                app.on_icon(Box::into_raw(Box::new(result)) as isize);
+            };
+            deliver(app, "unrelated.exe");
+            assert!(!app.docks[0].dirty);
+            deliver(app, "idle.exe");
+            assert!(app.docks[0].dirty && app.frame_on);
+            assert!(app.icons.pixels("idle.exe", DOCK_ICON_SRC_SIZE).is_some());
+        });
     }
 
     /// 在真实常驻工作区内验证顶栏退回壁纸，并保留透明 Dock 供横滑测试取样。
