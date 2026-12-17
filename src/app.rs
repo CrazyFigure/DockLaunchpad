@@ -6982,6 +6982,10 @@ impl App {
         self.sync_overlay_hooks();
     }
 
+    pub fn panel_timer(&mut self, timer_id: usize) {
+        self.status_panel.on_timer(timer_id);
+    }
+
     fn on_panel_data(&mut self, lparam: isize) {
         let (token, data) = *unsafe { Box::from_raw(lparam as *mut (u64, NetworkData)) };
         self.status_panel.on_network_data(token, data);

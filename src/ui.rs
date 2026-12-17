@@ -3276,6 +3276,10 @@ pub struct TooltipPopup {
 }
 
 impl TooltipPopup {
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     fn ensure_window(&mut self, owner: HWND, hinst: HINSTANCE) -> bool {
         if !self.hwnd.is_invalid() && unsafe { IsWindow(self.hwnd).as_bool() } {
             return true;

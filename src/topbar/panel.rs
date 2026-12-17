@@ -8,8 +8,8 @@ mod display_color;
 use windows::core::{w, GUID, HRESULT, Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, AC_SRC_OVER, BLENDFUNCTION, HFONT, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    DeleteObject, GetMonitorInfoW, ScreenToClient, AC_SRC_OVER, BLENDFUNCTION, HDC, HFONT,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Appearance, BrightnessMode};
 use crate::topbar::brightness::{self, Event as BrightnessEvent};
+use crate::topbar::calendar::{self, CellSubKind, FocusPillKind, WorkStatus};
 use crate::topbar::ime::{self, ImeLayoutItem};
 use crate::ui::*;
 use crate::win32::{dp, get_x_lparam, get_y_lparam, wide, wide_static};
@@ -47,6 +48,7 @@ use display_color::{ColorEditor, ColorPalette};
 
 pub const CLASS_PANEL: &str = "DockLaunchpadStatusPanel";
 pub const WM_APP_PANEL_DATA: u32 = WM_APP + 35;
+const TIMER_CAL_TIP: usize = 1;
 
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
@@ -141,6 +143,7 @@ pub enum PanelHit {
     CalPrev,
     CalToday,
     CalNext,
+    CalDay(i32, i32, i32),
     CalNotify,
 }
 
@@ -239,15 +242,23 @@ pub struct StatusPanel {
     power_schemes: Vec<PowerSchemeItem>,
     cal_year: i32,
     cal_month: i32,
+    cal_selected: (i32, i32, i32),
     cal_view: CalView,
     today: (i32, i32, i32),
     // 绘图资源（关闭即释放）
     font: HFONT,
     font_bold: HFONT,
+    font_title_sm: HFONT,
     font_sub: HFONT,
+    font_day_sub: HFONT,
+    font_badge: HFONT,
     font_big: HFONT,
     target: DibTarget,
     scratch: DibTarget,
+    // 日历 100ms 悬停提示
+    tip_zones: Vec<(RECT, String)>,
+    tip_pending: Option<(RECT, String)>,
+    tooltip: TooltipPopup,
 }
 
 impl Default for StatusPanel {
@@ -292,14 +303,21 @@ impl Default for StatusPanel {
             power_schemes: Vec::new(),
             cal_year: now.0,
             cal_month: now.1,
+            cal_selected: now,
             cal_view: CalView::Days,
             today: now,
             font: HFONT::default(),
             font_bold: HFONT::default(),
+            font_title_sm: HFONT::default(),
             font_sub: HFONT::default(),
+            font_day_sub: HFONT::default(),
+            font_badge: HFONT::default(),
             font_big: HFONT::default(),
             target: DibTarget::default(),
             scratch: DibTarget::default(),
+            tip_zones: Vec::new(),
+            tip_pending: None,
+            tooltip: TooltipPopup::default(),
         }
     }
 }
@@ -358,13 +376,24 @@ impl StatusPanel {
         self.destroy_fonts();
         self.font = make_font(dp(13, self.dpi), 400);
         self.font_bold = make_font(dp(14, self.dpi), 600);
+        self.font_title_sm = make_font(dp(13, self.dpi), 600);
         self.font_sub = make_font(dp(11, self.dpi), 400);
+        self.font_day_sub = make_font(dp(10, self.dpi), 400);
+        self.font_badge = make_font(dp(9, self.dpi), 600);
         self.font_big = make_font(dp(22, self.dpi), 600);
     }
 
     fn destroy_fonts(&mut self) {
         unsafe {
-            for f in [self.font, self.font_bold, self.font_sub, self.font_big] {
+            for f in [
+                self.font,
+                self.font_bold,
+                self.font_title_sm,
+                self.font_sub,
+                self.font_day_sub,
+                self.font_badge,
+                self.font_big,
+            ] {
                 if !f.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(f.0));
                 }
@@ -372,7 +401,10 @@ impl StatusPanel {
         }
         self.font = HFONT::default();
         self.font_bold = HFONT::default();
+        self.font_title_sm = HFONT::default();
         self.font_sub = HFONT::default();
+        self.font_day_sub = HFONT::default();
+        self.font_badge = HFONT::default();
         self.font_big = HFONT::default();
     }
 
@@ -456,6 +488,7 @@ impl StatusPanel {
             }
         }
         self.cal_view = CalView::Days;
+        self.clear_tooltip();
 
         // 统一接入顶部栏锚定抽屉展开动效，支持收起中途反向无跳变接续
         self.drawer
@@ -482,6 +515,7 @@ impl StatusPanel {
         self.pressed = PanelHit::None;
         self.drag_slider = false;
         self.drag_display = None;
+        self.clear_tooltip();
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -506,6 +540,11 @@ impl StatusPanel {
         if just_closed {
             self.finish_close();
             return (false, true, true);
+        }
+        if !animating && self.tip_pending.is_some() && !self.tooltip.is_visible() && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CAL_TIP, 100, None);
+            }
         }
         if changed {
             self.render();
@@ -538,6 +577,8 @@ impl StatusPanel {
         self.hover = PanelHit::None;
         self.pressed = PanelHit::None;
         self.zones.clear();
+        self.tip_zones.clear();
+        self.clear_tooltip();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -546,6 +587,7 @@ impl StatusPanel {
     }
 
     pub fn destroy(&mut self) {
+        self.tooltip.destroy();
         self.close();
         self.bright_worker.stop();
         if !self.hwnd.0.is_null() {
@@ -605,6 +647,7 @@ impl StatusPanel {
                 self.today = now;
                 self.cal_year = now.0;
                 self.cal_month = now.1;
+                self.cal_selected = now;
             }
         }
     }
@@ -715,7 +758,7 @@ impl StatusPanel {
                 (dp(286, d), dp(136, d) + rows * dp(34, d))
             }
             PanelKind::Control => (dp(296, d), dp(132, d)),
-            PanelKind::Clock => (dp(292, d), dp(304, d)),
+            PanelKind::Clock => (dp(336, d), dp(416, d)),
         };
         self.w = w;
         let want_gap = dp(4, d);
@@ -761,6 +804,13 @@ impl StatusPanel {
             self.hover = hit;
             self.render();
         }
+        let next_tip = self
+            .tip_zones
+            .iter()
+            .rev()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .cloned();
+        self.update_tooltip(next_tip);
         PanelAction::None
     }
 
@@ -768,6 +818,7 @@ impl StatusPanel {
         if !self.is_open() {
             return;
         }
+        self.clear_tooltip();
         if !self.is_dragging_slider() && self.hover != PanelHit::None {
             self.hover = PanelHit::None;
             self.render();
@@ -778,6 +829,7 @@ impl StatusPanel {
         if !self.is_open() {
             return PanelAction::None;
         }
+        self.clear_tooltip();
         let hit = self.hit_test(x, y);
         self.pressed = hit.clone();
         if hit == PanelHit::VolSlider {
@@ -1015,18 +1067,22 @@ impl StatusPanel {
                     CalView::Months => CalView::Years,
                     CalView::Years => CalView::Days,
                 };
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
             PanelHit::CalPickMonth(m) => {
                 self.cal_month = m.clamp(1, 12);
+                self.cal_selected = default_selected_for_month(self.cal_year, self.cal_month, self.today);
                 self.cal_view = CalView::Days;
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
             PanelHit::CalPickYear(yr) => {
                 self.cal_year = yr.clamp(1900, 2999);
                 self.cal_view = CalView::Months;
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
@@ -1034,15 +1090,17 @@ impl StatusPanel {
                 match self.cal_view {
                     CalView::Days => {
                         if self.cal_month <= 1 {
-                            self.cal_year -= 1;
+                            self.cal_year = (self.cal_year - 1).max(1900);
                             self.cal_month = 12;
                         } else {
                             self.cal_month -= 1;
                         }
+                        self.cal_selected = default_selected_for_month(self.cal_year, self.cal_month, self.today);
                     }
                     CalView::Months => self.cal_year = (self.cal_year - 1).max(1900),
                     CalView::Years => self.cal_year = (self.cal_year - 12).max(1900),
                 }
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
@@ -1050,27 +1108,114 @@ impl StatusPanel {
                 match self.cal_view {
                     CalView::Days => {
                         if self.cal_month >= 12 {
-                            self.cal_year += 1;
+                            self.cal_year = (self.cal_year + 1).min(2999);
                             self.cal_month = 1;
                         } else {
                             self.cal_month += 1;
                         }
+                        self.cal_selected = default_selected_for_month(self.cal_year, self.cal_month, self.today);
                     }
                     CalView::Months => self.cal_year = (self.cal_year + 1).min(2999),
                     CalView::Years => self.cal_year = (self.cal_year + 12).min(2999),
                 }
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
             PanelHit::CalToday => {
                 self.cal_year = self.today.0;
                 self.cal_month = self.today.1;
+                self.cal_selected = self.today;
                 self.cal_view = CalView::Days;
+                self.clear_tooltip();
+                self.render();
+                PanelAction::None
+            }
+            PanelHit::CalDay(y, m, d) => {
+                self.cal_year = y.clamp(1900, 2999);
+                self.cal_month = m.clamp(1, 12);
+                self.cal_selected = (self.cal_year, self.cal_month, d);
+                self.cal_view = CalView::Days;
+                self.clear_tooltip();
                 self.render();
                 PanelAction::None
             }
             PanelHit::None => PanelAction::None,
         }
+    }
+
+    /// 定时器回调：悬停满 100ms 后显示自定义 Tooltip，防止动画或移出后误弹出。
+    pub fn on_timer(&mut self, timer_id: usize) {
+        if timer_id != TIMER_CAL_TIP {
+            return;
+        }
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_CAL_TIP);
+            }
+        }
+        if !self.is_open() || self.pressed != PanelHit::None || self.hwnd.0.is_null() {
+            self.clear_tooltip();
+            return;
+        }
+        if self.drawer.is_animating(self.visible) {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CAL_TIP, 60, None);
+            }
+            return;
+        }
+        let Some((anchor, text)) = self.tip_pending.clone() else {
+            return;
+        };
+        let mut cursor = POINT::default();
+        let inside = unsafe {
+            GetCursorPos(&mut cursor).is_ok()
+                && WindowFromPoint(cursor) == self.hwnd
+                && ScreenToClient(self.hwnd, &mut cursor).as_bool()
+                && cursor.x >= anchor.left
+                && cursor.x < anchor.right
+                && cursor.y >= anchor.top
+                && cursor.y < anchor.bottom
+        };
+        if !inside {
+            self.clear_tooltip();
+            return;
+        }
+        let s = self.dpi as f32 / 96.0;
+        self.tooltip.show(
+            self.hwnd,
+            crate::win32::hinstance(),
+            self.font_sub,
+            &anchor,
+            &text,
+            self.w,
+            self.h,
+            s,
+        );
+    }
+
+    /// 切换悬停区域并按 100ms 防抖重置自定义 Tooltip。
+    fn update_tooltip(&mut self, next: Option<(RECT, String)>) {
+        if next == self.tip_pending {
+            return;
+        }
+        self.clear_tooltip();
+        self.tip_pending = next;
+        if self.tip_pending.is_some() && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CAL_TIP, 100, None);
+            }
+        }
+    }
+
+    fn clear_tooltip(&mut self) {
+        self.tip_pending = None;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_CAL_TIP);
+            }
+        }
+        self.tooltip.hide();
     }
 
     fn hit_test(&self, x: i32, y: i32) -> PanelHit {
@@ -1097,6 +1242,7 @@ impl StatusPanel {
         let Some(mut sf) = self.target.surface() else { return };
         sf.clear_rect_transparent(w, h);
         self.zones.clear();
+        self.tip_zones.clear();
 
         let d = self.dpi;
         let s = d as f32 / 96.0;
@@ -1516,153 +1662,8 @@ impl StatusPanel {
                 }
             }
             PanelKind::Clock => {
-                // 头部年月（可点击切换 月/年 视图）+ 翻页/今天
-                let hdr = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(28, d) };
-                let title_r = RECT { left: hdr.left, top: hdr.top + dp(1, d), right: hdr.right - dp(108, d), bottom: hdr.bottom - dp(1, d) };
-                let title_txt = match self.cal_view {
-                    CalView::Days => format!("{}年{}月 ▾", self.cal_year, self.cal_month),
-                    CalView::Months => format!("{}年 ▾", self.cal_year),
-                    CalView::Years => {
-                        let start = year_page_start(self.cal_year);
-                        format!("{} - {} ▴", start, start + 11)
-                    }
-                };
-                if self.hover == PanelHit::CalTitle {
-                    sf.fill_rrect(&title_r, 6.0 * s, hov_bg);
-                }
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, &title_txt, self.font_bold, &RECT { left: title_r.left + dp(6, d), top: title_r.top, right: title_r.right - dp(4, d), bottom: title_r.bottom }, fg, TextAlign::Left, false, s);
-                self.zones.push((title_r, PanelHit::CalTitle));
-
-                let today_r = RECT { left: hdr.right - dp(102, d), top: hdr.top + dp(2, d), right: hdr.right - dp(58, d), bottom: hdr.bottom - dp(2, d) };
-                sf.fill_rrect(&today_r, 6.0 * s, if self.hover == PanelHit::CalToday { hov_bg } else { card_bg });
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, "今天", self.font_sub, &today_r, fg, TextAlign::Center, false, s);
-                self.zones.push((today_r, PanelHit::CalToday));
-
-                let prev_r = RECT { left: hdr.right - dp(52, d), top: hdr.top + dp(2, d), right: hdr.right - dp(28, d), bottom: hdr.bottom - dp(2, d) };
-                sf.fill_rrect(&prev_r, 6.0 * s, if self.hover == PanelHit::CalPrev { hov_bg } else { card_bg });
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, "‹", self.font_bold, &prev_r, fg, TextAlign::Center, false, s);
-                self.zones.push((prev_r, PanelHit::CalPrev));
-
-                let next_r = RECT { left: hdr.right - dp(24, d), top: hdr.top + dp(2, d), right: hdr.right, bottom: hdr.bottom - dp(2, d) };
-                sf.fill_rrect(&next_r, 6.0 * s, if self.hover == PanelHit::CalNext { hov_bg } else { card_bg });
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, "›", self.font_bold, &next_r, fg, TextAlign::Center, false, s);
-                self.zones.push((next_r, PanelHit::CalNext));
-                y += dp(34, d);
-
-                match self.cal_view {
-                    CalView::Days => {
-                        let cell_w = (w - pad * 2) / 7;
-                        let week_h = dp(22, d);
-                        for (ci, wd) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
-                            let wr = RECT { left: pad + ci as i32 * cell_w, top: y, right: pad + (ci as i32 + 1) * cell_w, bottom: y + week_h };
-                            draw_transparent_text_aligned(&mut sf, &mut self.scratch, wd, self.font_sub, &wr, fg_dim, TextAlign::Center, false, s);
-                        }
-                        y += week_h + dp(4, d);
-
-                        let cell_h = dp(32, d);
-                        let cells = month_grid(self.cal_year, self.cal_month);
-                        for (idx, (cy_val, cm_val, cd_val, in_month)) in cells.into_iter().enumerate() {
-                            let r_idx = (idx / 7) as i32;
-                            let c_idx = (idx % 7) as i32;
-                            let cr = RECT {
-                                left: pad + c_idx * cell_w,
-                                top: y + r_idx * cell_h,
-                                right: pad + (c_idx + 1) * cell_w,
-                                bottom: y + (r_idx + 1) * cell_h,
-                            };
-                            let is_today = (cy_val, cm_val, cd_val) == self.today;
-                            if is_today {
-                                let cx = (cr.left + cr.right) as f32 * 0.5;
-                                let cy = (cr.top + cr.bottom) as f32 * 0.5;
-                                sf.fill_circle(cx, cy, 13.0 * s, acc);
-                            }
-                            let txt = cd_val.to_string();
-                            let tcol = if is_today {
-                                rgb(0xFFFFFF, 1.0)
-                            } else if in_month {
-                                fg
-                            } else {
-                                (fg_dim.0, fg_dim.1, fg_dim.2, 0.45)
-                            };
-                            draw_transparent_text_aligned(&mut sf, &mut self.scratch, &txt, self.font, &cr, tcol, TextAlign::Center, false, s);
-                        }
-                    }
-                    CalView::Months => {
-                        let gap = dp(8, d);
-                        let cw = (w - pad * 2 - gap * 3) / 4;
-                        let ch = dp(60, d);
-                        y += dp(8, d);
-                        for idx in 0..12 {
-                            let m = idx + 1;
-                            let r_idx = idx / 4;
-                            let c_idx = idx % 4;
-                            let cr = RECT {
-                                left: pad + c_idx * (cw + gap),
-                                top: y + r_idx * (ch + gap),
-                                right: pad + c_idx * (cw + gap) + cw,
-                                bottom: y + r_idx * (ch + gap) + ch,
-                            };
-                            let hit = PanelHit::CalPickMonth(m);
-                            let selected = m == self.cal_month;
-                            let is_cur_month = self.cal_year == self.today.0 && m == self.today.1;
-                            let bg_c = if self.hover == hit {
-                                hov_bg
-                            } else if selected {
-                                acc_soft
-                            } else {
-                                card_bg
-                            };
-                            sf.fill_rrect(&cr, 8.0 * s, bg_c);
-                            if is_cur_month {
-                                sf.stroke_rrect(&cr, 8.0 * s, 1.2 * s, acc);
-                            }
-                            draw_transparent_text_aligned(&mut sf, &mut self.scratch, &format!("{m}月"), self.font, &cr, if selected { acc } else { fg }, TextAlign::Center, false, s);
-                            self.zones.push((cr, hit));
-                        }
-                    }
-                    CalView::Years => {
-                        let gap = dp(8, d);
-                        let cw = (w - pad * 2 - gap * 3) / 4;
-                        let ch = dp(60, d);
-                        let start = year_page_start(self.cal_year);
-                        y += dp(8, d);
-                        for idx in 0..12 {
-                            let yr = start + idx;
-                            let r_idx = idx / 4;
-                            let c_idx = idx % 4;
-                            let cr = RECT {
-                                left: pad + c_idx * (cw + gap),
-                                top: y + r_idx * (ch + gap),
-                                right: pad + c_idx * (cw + gap) + cw,
-                                bottom: y + r_idx * (ch + gap) + ch,
-                            };
-                            let hit = PanelHit::CalPickYear(yr);
-                            let selected = yr == self.cal_year;
-                            let is_cur_year = yr == self.today.0;
-                            let bg_c = if self.hover == hit {
-                                hov_bg
-                            } else if selected {
-                                acc_soft
-                            } else {
-                                card_bg
-                            };
-                            sf.fill_rrect(&cr, 8.0 * s, bg_c);
-                            if is_cur_year {
-                                sf.stroke_rrect(&cr, 8.0 * s, 1.2 * s, acc);
-                            }
-                            draw_transparent_text_aligned(&mut sf, &mut self.scratch, &yr.to_string(), self.font, &cr, if selected { acc } else { fg }, TextAlign::Center, false, s);
-                            self.zones.push((cr, hit));
-                        }
-                    }
-                }
-
-                let foot = RECT { left: pad, top: card.bottom - dp(34, d), right: w - pad, bottom: card.bottom - dp(8, d) };
-                sf.fill_rect(&RECT { left: pad, top: foot.top - dp(4, d), right: w - pad, bottom: foot.top - dp(3, d) }, sep);
-                if self.hover == PanelHit::CalNotify {
-                    sf.fill_rrect(&foot, 6.0 * s, hov_bg);
-                }
-                draw_transparent_text_aligned(&mut sf, &mut self.scratch, "打开系统通知中心", self.font_sub, &foot, fg, TextAlign::Center, false, s);
-                self.zones.push((foot, PanelHit::CalNotify));
+                let pal = ClockPalette::new(dark, card_bg, hov_bg, press_bg, sep, fg, fg_dim, acc, acc_soft);
+                self.render_clock_panel(&mut sf, dc, card, w, pad, y, d, s, &pal);
             }
         }
 
@@ -1707,6 +1708,453 @@ impl StatusPanel {
         sf.fill_circle(kx, cy + 1.0 * s, kr, (0.0, 0.0, 0.0, 0.16));
         sf.fill_circle(kx, cy, kr, rgb(0xFFFFFF, 1.0));
         sf.stroke_circle(kx, cy, kr, 1.0, (0.0, 0.0, 0.0, 0.12));
+    }
+
+    /// 方案 B 展开日历主渲染：顶部导航 + 选中日聚焦卡 + 7×6 双行农历/节假日历格 + 底栏。
+    #[allow(clippy::too_many_arguments)]
+    fn render_clock_panel(
+        &mut self,
+        sf: &mut Surface,
+        dc: HDC,
+        card: RECT,
+        w: i32,
+        pad: i32,
+        mut y: i32,
+        d: u32,
+        s: f32,
+        pal: &ClockPalette,
+    ) {
+        let hdr = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(28, d) };
+        let title_r = RECT { left: hdr.left, top: hdr.top + dp(1, d), right: hdr.right - dp(108, d), bottom: hdr.bottom - dp(1, d) };
+        let title_txt = match self.cal_view {
+            CalView::Days => format!("{}年{}月 ▾", self.cal_year, self.cal_month),
+            CalView::Months => format!("{}年 ▾", self.cal_year),
+            CalView::Years => {
+                let start = year_page_start(self.cal_year);
+                format!("{} - {} ▴", start, start + 11)
+            }
+        };
+        let title_bg = pal.interactive_bg(self.pressed == PanelHit::CalTitle, self.hover == PanelHit::CalTitle, None);
+        if let Some(bg_c) = title_bg {
+            sf.fill_rrect(&title_r, 6.0 * s, bg_c);
+        }
+        draw_transparent_text_aligned(
+            sf,
+            &mut self.scratch,
+            &title_txt,
+            self.font_bold,
+            &RECT { left: title_r.left + dp(6, d), top: title_r.top, right: title_r.right - dp(4, d), bottom: title_r.bottom },
+            pal.fg,
+            TextAlign::Left,
+            false,
+            s,
+        );
+        self.zones.push((title_r, PanelHit::CalTitle));
+
+        for (btn_r, hit, label, font) in [
+            (
+                RECT { left: hdr.right - dp(102, d), top: hdr.top + dp(2, d), right: hdr.right - dp(58, d), bottom: hdr.bottom - dp(2, d) },
+                PanelHit::CalToday,
+                "今天",
+                self.font_sub,
+            ),
+            (
+                RECT { left: hdr.right - dp(52, d), top: hdr.top + dp(2, d), right: hdr.right - dp(28, d), bottom: hdr.bottom - dp(2, d) },
+                PanelHit::CalPrev,
+                "‹",
+                self.font_bold,
+            ),
+            (
+                RECT { left: hdr.right - dp(24, d), top: hdr.top + dp(2, d), right: hdr.right, bottom: hdr.bottom - dp(2, d) },
+                PanelHit::CalNext,
+                "›",
+                self.font_bold,
+            ),
+        ] {
+            let bg_c = pal
+                .interactive_bg(self.pressed == hit, self.hover == hit, Some(pal.card_bg))
+                .unwrap_or(pal.card_bg);
+            sf.fill_rrect(&btn_r, 6.0 * s, bg_c);
+            draw_transparent_text_aligned(sf, &mut self.scratch, label, font, &btn_r, pal.fg, TextAlign::Center, false, s);
+            self.zones.push((btn_r, hit));
+        }
+        y += dp(34, d);
+
+        match self.cal_view {
+            CalView::Days => {
+                self.render_clock_focus_card(sf, dc, w, pad, y, d, s, pal);
+                y += dp(58, d);
+                self.render_clock_days_grid(sf, w, pad, y, d, s, pal);
+            }
+            CalView::Months => {
+                self.render_clock_months_or_years(sf, w, pad, y, d, s, pal, true);
+            }
+            CalView::Years => {
+                self.render_clock_months_or_years(sf, w, pad, y, d, s, pal, false);
+            }
+        }
+
+        let foot = RECT { left: pad, top: card.bottom - dp(34, d), right: w - pad, bottom: card.bottom - dp(8, d) };
+        sf.fill_rect(&RECT { left: pad, top: foot.top - dp(4, d), right: w - pad, bottom: foot.top - dp(3, d) }, pal.sep);
+        if let Some(bg_c) = pal.interactive_bg(self.pressed == PanelHit::CalNotify, self.hover == PanelHit::CalNotify, None) {
+            sf.fill_rrect(&foot, 6.0 * s, bg_c);
+        }
+        draw_transparent_text_aligned(sf, &mut self.scratch, "打开系统通知中心", self.font_sub, &foot, pal.fg, TextAlign::Center, false, s);
+        self.zones.push((foot, PanelHit::CalNotify));
+    }
+
+    /// 绘制顶部聚焦卡：左侧农历与干支生肖，右侧法定假期/调休状态胶囊及节气提醒。
+    #[allow(clippy::too_many_arguments)]
+    fn render_clock_focus_card(
+        &mut self,
+        sf: &mut Surface,
+        dc: HDC,
+        w: i32,
+        pad: i32,
+        y: i32,
+        d: u32,
+        s: f32,
+        pal: &ClockPalette,
+    ) {
+        let focus_r = RECT { left: pad, top: y, right: w - pad, bottom: y + dp(50, d) };
+        sf.fill_rrect(&focus_r, 10.0 * s, pal.card_bg);
+        sf.stroke_rrect(
+            &focus_r,
+            10.0 * s,
+            1.0,
+            if pal.dark { (1.0, 1.0, 1.0, 0.08) } else { (0.0, 0.0, 0.0, 0.06) },
+        );
+
+        let (sy, sm, sd) = self.cal_selected;
+        let info = calendar::day_info(sy, sm, sd);
+        let lunar_title = calendar::focus_lunar_title(&info);
+        let wd_label = if (sy, sm, sd) == self.today {
+            format!("· {} · 今天", calendar::focus_weekday_label(&info))
+        } else {
+            format!("· {} · {}月{}日", calendar::focus_weekday_label(&info), sm, sd)
+        };
+
+        // 先测算右侧状态胶囊宽度，给左侧农历与干支留出安全排版边界
+        let (pill_txt, pill_kind) = &info.focus_pill;
+        let (pill_tw, _) = measure_text(dc, pill_txt, self.font_day_sub);
+        let pill_w = (pill_tw + dp(14, d)).min(dp(136, d));
+        let pill_r = RECT {
+            left: focus_r.right - dp(10, d) - pill_w,
+            top: focus_r.top + dp(6, d),
+            right: focus_r.right - dp(10, d),
+            bottom: focus_r.top + dp(24, d),
+        };
+        let (pill_bg, pill_fg) = match pill_kind {
+            FocusPillKind::Holiday => (pal.hol_bg, pal.hol_fg),
+            FocusPillKind::Workday => (pal.work_bg, pal.work_fg),
+            FocusPillKind::Festival => (pal.fest_bg, pal.fest_fg),
+            FocusPillKind::SolarTerm => (pal.acc_soft, pal.term_fg),
+        };
+        sf.fill_rrect(&pill_r, 6.0 * s, pill_bg);
+        draw_transparent_text_aligned(sf, &mut self.scratch, pill_txt, self.font_day_sub, &pill_r, pill_fg, TextAlign::Center, false, s);
+
+        let right_sub_r = RECT {
+            left: focus_r.left + dp(136, d),
+            top: focus_r.top + dp(26, d),
+            right: focus_r.right - dp(10, d),
+            bottom: focus_r.bottom - dp(5, d),
+        };
+        let sub_col = if info.focus_sub.starts_with("节日") { pal.fest_fg } else { pal.term_fg };
+        draw_transparent_text_aligned(sf, &mut self.scratch, &info.focus_sub, self.font_day_sub, &right_sub_r, sub_col, TextAlign::Right, false, s);
+
+        let left_x = focus_r.left + dp(10, d);
+        let left_max_r = pill_r.left - dp(6, d);
+        let (lunar_w, _) = measure_text(dc, &lunar_title, self.font_title_sm);
+        let lunar_r = RECT {
+            left: left_x,
+            top: focus_r.top + dp(5, d),
+            right: (left_x + lunar_w + dp(2, d)).min(left_max_r),
+            bottom: focus_r.top + dp(24, d),
+        };
+        draw_transparent_text_aligned(sf, &mut self.scratch, &lunar_title, self.font_title_sm, &lunar_r, pal.fg, TextAlign::Left, false, s);
+
+        if lunar_r.right + dp(6, d) < left_max_r {
+            let wd_r = RECT {
+                left: lunar_r.right + dp(3, d),
+                top: focus_r.top + dp(6, d),
+                right: left_max_r,
+                bottom: focus_r.top + dp(24, d),
+            };
+            draw_transparent_text_aligned(sf, &mut self.scratch, &wd_label, self.font_sub, &wd_r, pal.fg_dim, TextAlign::Left, false, s);
+        }
+
+        let gz_r = RECT {
+            left: left_x,
+            top: focus_r.top + dp(26, d),
+            right: (focus_r.right - dp(116, d)).max(left_x + dp(60, d)),
+            bottom: focus_r.bottom - dp(5, d),
+        };
+        draw_transparent_text_aligned(sf, &mut self.scratch, &info.ganzhi_line, self.font_sub, &gz_r, pal.fg_dim, TextAlign::Left, false, s);
+
+        self.tip_zones.push((focus_r, info.tooltip));
+    }
+
+    /// 绘制星期表头与 7×6 双行农历/节气/节假日单元格网格。
+    #[allow(clippy::too_many_arguments)]
+    fn render_clock_days_grid(
+        &mut self,
+        sf: &mut Surface,
+        w: i32,
+        pad: i32,
+        mut y: i32,
+        d: u32,
+        s: f32,
+        pal: &ClockPalette,
+    ) {
+        let gap = dp(2, d);
+        let cell_w = dp(42, d);
+        let grid_w = cell_w * 7 + gap * 6;
+        let x0 = pad + ((w - pad * 2 - grid_w) / 2).max(0);
+        let week_h = dp(20, d);
+        for (ci, wd) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+            let cx = x0 + ci as i32 * (cell_w + gap);
+            let wr = RECT { left: cx, top: y, right: cx + cell_w, bottom: y + week_h };
+            let col = if ci >= 5 {
+                (pal.fg_dim.0, pal.fg_dim.1, pal.fg_dim.2, 0.72)
+            } else {
+                pal.fg_dim
+            };
+            draw_transparent_text_aligned(sf, &mut self.scratch, wd, self.font_sub, &wr, col, TextAlign::Center, false, s);
+        }
+        y += week_h + dp(4, d);
+
+        let cell_h = dp(38, d);
+        let cells = month_grid(self.cal_year, self.cal_month);
+        for (idx, (cy_val, cm_val, cd_val, in_month)) in cells.into_iter().enumerate() {
+            let r_idx = (idx / 7) as i32;
+            let c_idx = (idx % 7) as i32;
+            let cx = x0 + c_idx * (cell_w + gap);
+            let cy = y + r_idx * (cell_h + gap);
+            let cr = RECT { left: cx, top: cy, right: cx + cell_w, bottom: cy + cell_h };
+
+            let is_today = (cy_val, cm_val, cd_val) == self.today;
+            let is_selected = (cy_val, cm_val, cd_val) == self.cal_selected;
+            let is_weekend = c_idx >= 5;
+            let hit = PanelHit::CalDay(cy_val, cm_val, cd_val);
+            let info = calendar::day_info(cy_val, cm_val, cd_val);
+
+            let base_tint = match info.work_status {
+                Some(WorkStatus::Holiday { .. }) => Some(scale_alpha(pal.hol_bg, if in_month { 1.0 } else { 0.55 })),
+                Some(WorkStatus::Workday { .. }) => Some(scale_alpha(pal.work_bg, if in_month { 1.0 } else { 0.55 })),
+                None => None,
+            };
+            if is_today {
+                sf.fill_rrect(&cr, 8.0 * s, pal.acc);
+                if self.pressed == hit && self.hover == hit {
+                    sf.fill_rrect(&cr, 8.0 * s, (0.0, 0.0, 0.0, 0.14));
+                } else if self.hover == hit {
+                    sf.fill_rrect(&cr, 8.0 * s, (1.0, 1.0, 1.0, 0.10));
+                }
+            } else {
+                let bg_c = if self.pressed == hit && self.hover == hit {
+                    Some(pal.press_bg)
+                } else if self.hover == hit {
+                    Some(pal.hov_bg)
+                } else if is_selected {
+                    Some(pal.acc_soft)
+                } else {
+                    base_tint
+                };
+                if let Some(c) = bg_c {
+                    sf.fill_rrect(&cr, 8.0 * s, c);
+                }
+                if is_selected {
+                    sf.stroke_rrect(&cr, 8.0 * s, 1.3 * s, pal.acc);
+                }
+            }
+
+            // 右上角“休/班”角标
+            if let Some(ws) = info.work_status {
+                let (tag, tag_col) = match ws {
+                    WorkStatus::Holiday { .. } => ("休", if is_today { rgb(0xFFFFFF, 0.96) } else { pal.hol_fg }),
+                    WorkStatus::Workday { .. } => ("班", if is_today { rgb(0xFFFFFF, 0.96) } else { pal.work_fg }),
+                };
+                let br = RECT {
+                    left: cr.right - dp(12, d),
+                    top: cr.top + dp(1, d),
+                    right: cr.right - dp(1, d),
+                    bottom: cr.top + dp(12, d),
+                };
+                let tag_col = if in_month || is_today { tag_col } else { scale_alpha(tag_col, 0.55) };
+                draw_transparent_text_aligned(sf, &mut self.scratch, tag, self.font_badge, &br, tag_col, TextAlign::Center, false, s);
+            }
+
+            // 公历日期（带休/班角标的两位数略微左让，避免 96 DPI 下与角标贴近）
+            let greg_right = if info.work_status.is_some() && cd_val >= 10 {
+                cr.right - dp(5, d)
+            } else {
+                cr.right
+            };
+            let greg_r = RECT { left: cr.left, top: cr.top + dp(3, d), right: greg_right, bottom: cr.top + dp(21, d) };
+            let greg_font = if is_today || is_selected { self.font_title_sm } else { self.font };
+            let mut greg_col = if is_today {
+                rgb(0xFFFFFF, 1.0)
+            } else if is_weekend {
+                pal.fg_dim
+            } else {
+                pal.fg
+            };
+            if !in_month && !is_today {
+                greg_col = scale_alpha(greg_col, 0.42);
+            }
+            draw_transparent_text_aligned(sf, &mut self.scratch, &cd_val.to_string(), greg_font, &greg_r, greg_col, TextAlign::Center, false, s);
+
+            // 下行农历 / 节气 / 节日
+            let sub_r = RECT { left: cr.left + dp(1, d), top: cr.top + dp(20, d), right: cr.right - dp(1, d), bottom: cr.bottom - dp(3, d) };
+            let mut sub_col = if is_today {
+                rgb(0xFFFFFF, 0.92)
+            } else {
+                match info.cell_sub_kind {
+                    CellSubKind::MajorFestival | CellSubKind::Festival => pal.fest_fg,
+                    CellSubKind::SolarTerm | CellSubKind::LunarMonth => pal.term_fg,
+                    CellSubKind::Normal => pal.fg_dim,
+                }
+            };
+            if !in_month && !is_today {
+                sub_col = scale_alpha(sub_col, 0.48);
+            }
+            draw_transparent_text_aligned(sf, &mut self.scratch, &info.cell_sub, self.font_day_sub, &sub_r, sub_col, TextAlign::Center, false, s);
+
+            self.zones.push((cr, hit));
+            self.tip_zones.push((cr, info.tooltip));
+        }
+    }
+
+    /// 绘制月份或年份快速跳转网格。
+    #[allow(clippy::too_many_arguments)]
+    fn render_clock_months_or_years(
+        &mut self,
+        sf: &mut Surface,
+        w: i32,
+        pad: i32,
+        mut y: i32,
+        d: u32,
+        s: f32,
+        pal: &ClockPalette,
+        months_mode: bool,
+    ) {
+        let gap = dp(10, d);
+        let cw = (w - pad * 2 - gap * 3) / 4;
+        let ch = dp(86, d);
+        let start = if months_mode { 1 } else { year_page_start(self.cal_year) };
+        y += dp(14, d);
+        for idx in 0..12 {
+            let val = start + idx;
+            let r_idx = idx / 4;
+            let c_idx = idx % 4;
+            let cr = RECT {
+                left: pad + c_idx * (cw + gap),
+                top: y + r_idx * (ch + gap),
+                right: pad + c_idx * (cw + gap) + cw,
+                bottom: y + r_idx * (ch + gap) + ch,
+            };
+            let hit = if months_mode { PanelHit::CalPickMonth(val) } else { PanelHit::CalPickYear(val) };
+            let selected = if months_mode { val == self.cal_month } else { val == self.cal_year };
+            let is_cur = if months_mode {
+                self.cal_year == self.today.0 && val == self.today.1
+            } else {
+                val == self.today.0
+            };
+            let bg_c = pal
+                .interactive_bg(
+                    self.pressed == hit,
+                    self.hover == hit,
+                    Some(if selected { pal.acc_soft } else { pal.card_bg }),
+                )
+                .unwrap_or(pal.card_bg);
+            sf.fill_rrect(&cr, 8.0 * s, bg_c);
+            if is_cur {
+                sf.stroke_rrect(&cr, 8.0 * s, 1.2 * s, pal.acc);
+            }
+            let lbl = if months_mode { format!("{val}月") } else { val.to_string() };
+            draw_transparent_text_aligned(sf, &mut self.scratch, &lbl, self.font, &cr, if selected { pal.acc } else { pal.fg }, TextAlign::Center, false, s);
+            self.zones.push((cr, hit));
+        }
+    }
+}
+
+struct ClockPalette {
+    dark: bool,
+    card_bg: Rgba,
+    hov_bg: Rgba,
+    press_bg: Rgba,
+    sep: Rgba,
+    fg: Rgba,
+    fg_dim: Rgba,
+    acc: Rgba,
+    acc_soft: Rgba,
+    hol_bg: Rgba,
+    hol_fg: Rgba,
+    work_bg: Rgba,
+    work_fg: Rgba,
+    fest_bg: Rgba,
+    fest_fg: Rgba,
+    term_fg: Rgba,
+}
+
+impl ClockPalette {
+    fn new(
+        dark: bool,
+        card_bg: Rgba,
+        hov_bg: Rgba,
+        press_bg: Rgba,
+        sep: Rgba,
+        fg: Rgba,
+        fg_dim: Rgba,
+        acc: Rgba,
+        acc_soft: Rgba,
+    ) -> Self {
+        let term_fg = if dark {
+            (acc.0 + (1.0 - acc.0) * 0.36, acc.1 + (1.0 - acc.1) * 0.36, acc.2 + (1.0 - acc.2) * 0.36, 1.0)
+        } else {
+            acc
+        };
+        Self {
+            dark,
+            card_bg,
+            hov_bg,
+            press_bg,
+            sep,
+            fg,
+            fg_dim,
+            acc,
+            acc_soft,
+            hol_bg: if dark { rgb(0x34D399, 0.16) } else { rgb(0x10B981, 0.12) },
+            hol_fg: if dark { rgb(0x34D399, 1.0) } else { rgb(0x059669, 1.0) },
+            work_bg: if dark { rgb(0xFBBF24, 0.17) } else { rgb(0xF59E0B, 0.15) },
+            work_fg: if dark { rgb(0xFBBF24, 1.0) } else { rgb(0xD97706, 1.0) },
+            fest_bg: if dark { rgb(0xFB7185, 0.17) } else { rgb(0xE11D48, 0.11) },
+            fest_fg: if dark { rgb(0xFB7185, 1.0) } else { rgb(0xE11D48, 1.0) },
+            term_fg,
+        }
+    }
+
+    fn interactive_bg(&self, pressed: bool, hovered: bool, base: Option<Rgba>) -> Option<Rgba> {
+        if pressed && hovered {
+            Some(self.press_bg)
+        } else if hovered {
+            Some(self.hov_bg)
+        } else {
+            base
+        }
+    }
+}
+
+#[inline]
+fn scale_alpha(c: Rgba, factor: f32) -> Rgba {
+    (c.0, c.1, c.2, (c.3 * factor).clamp(0.0, 1.0))
+}
+
+fn default_selected_for_month(year: i32, month: i32, today: (i32, i32, i32)) -> (i32, i32, i32) {
+    if (year, month) == (today.0, today.1) {
+        today
+    } else {
+        (year, month, 1)
     }
 }
 
@@ -2202,6 +2650,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             crate::app::with_app(hwnd, |app| app.panel_lbutton_up(x, y));
             return LRESULT(0);
         }
+        WM_TIMER => {
+            crate::app::with_app(hwnd, |app| app.panel_timer(wparam.0));
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
             if wparam.0 as u32 == VK_ESCAPE.0 as u32 {
                 crate::app::with_app(hwnd, |app| app.close_panel());
@@ -2415,5 +2867,78 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(edit_hwnd);
         }
+    }
+
+    #[test]
+    fn clock_panel_selects_days_cross_months_and_exposes_tooltips() {
+        let mut panel = StatusPanel::default();
+        let mut app = Appearance::default();
+        app.reduce_motion = true;
+        let anchor_clock = RECT { left: 1760, top: 0, right: 1890, bottom: 30 };
+
+        panel.open(std::ptr::null_mut(), HWND::default(), PanelKind::Clock, anchor_clock, 96, HWND::default(), &app);
+        assert!(panel.is_open());
+
+        // 切换到 2026 年 12 月，验证 42 个日期格均可点击且带有完整农历/节气/节日悬停提示
+        panel.today = (2026, 12, 17);
+        panel.cal_year = 2026;
+        panel.cal_month = 12;
+        panel.cal_selected = (2026, 12, 17);
+        panel.render();
+
+        let day_count = panel
+            .zones
+            .iter()
+            .filter(|(_, h)| matches!(h, PanelHit::CalDay(_, _, _)))
+            .count();
+        assert_eq!(day_count, 42);
+        assert!(panel.tip_zones.len() >= 43, "聚焦卡与 42 个日期格均应有悬停提示");
+
+        // 点击 2026-12-22（冬至）应更新选中日期而保持在 12 月
+        let dec22 = panel
+            .zones
+            .iter()
+            .find(|(_, h)| *h == PanelHit::CalDay(2026, 12, 22))
+            .map(|(r, _)| *r)
+            .expect("2026-12-22 单元格应存在");
+        let _ = panel.on_lbutton_down((dec22.left + dec22.right) / 2, (dec22.top + dec22.bottom) / 2);
+        let _ = panel.on_lbutton_up(HWND::default(), (dec22.left + dec22.right) / 2, (dec22.top + dec22.bottom) / 2);
+        assert_eq!((panel.cal_year, panel.cal_month, panel.cal_selected), (2026, 12, (2026, 12, 22)));
+
+        // 点击下月跨月单元格 2027-01-01（元旦·休）应自动跳转到 2027 年 1 月并选中 1 日
+        let jan1 = panel
+            .zones
+            .iter()
+            .find(|(_, h)| *h == PanelHit::CalDay(2027, 1, 1))
+            .map(|(r, _)| *r)
+            .expect("跨月 2027-01-01 单元格应存在");
+        let _ = panel.on_lbutton_down((jan1.left + jan1.right) / 2, (jan1.top + jan1.bottom) / 2);
+        let _ = panel.on_lbutton_up(HWND::default(), (jan1.left + jan1.right) / 2, (jan1.top + jan1.bottom) / 2);
+        assert_eq!((panel.cal_year, panel.cal_month, panel.cal_selected), (2027, 1, (2027, 1, 1)));
+
+        // 点击“今天”应一键回到 2026-12-17
+        let today_r = panel
+            .zones
+            .iter()
+            .find(|(_, h)| *h == PanelHit::CalToday)
+            .map(|(r, _)| *r)
+            .expect("今天按钮应存在");
+        let _ = panel.on_lbutton_down((today_r.left + today_r.right) / 2, (today_r.top + today_r.bottom) / 2);
+        let _ = panel.on_lbutton_up(HWND::default(), (today_r.left + today_r.right) / 2, (today_r.top + today_r.bottom) / 2);
+        assert_eq!((panel.cal_year, panel.cal_month, panel.cal_selected), (2026, 12, (2026, 12, 17)));
+
+        // 悬停在冬至单元格上应填充 100ms Tooltip 待显示目标，移出则清理
+        let dec22_again = panel
+            .zones
+            .iter()
+            .find(|(_, h)| *h == PanelHit::CalDay(2026, 12, 22))
+            .map(|(r, _)| *r)
+            .unwrap();
+        let _ = panel.on_mouse_move((dec22_again.left + dec22_again.right) / 2, (dec22_again.top + dec22_again.bottom) / 2);
+        assert!(panel.tip_pending.as_ref().is_some_and(|(_, t)| t.contains("冬至")));
+        panel.on_mouse_leave();
+        assert!(panel.tip_pending.is_none());
+
+        panel.destroy();
     }
 }
