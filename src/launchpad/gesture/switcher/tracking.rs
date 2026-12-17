@@ -122,7 +122,7 @@ fn preview_expired(idle: Duration, mouse_tracking: bool) -> bool {
 
 /// 输入坐标可以合并或突跳，画面每秒最多移动三屏，掉帧后单帧最多追赶 8%。
 fn advance(current: f32, goal: f32, seconds: f32) -> f32 {
-    let limit = (seconds * 3.0).min(0.08);
+    let limit = (seconds * DRAG_SPEED).min(0.08);
     goal.clamp(current - limit, current + limit)
 }
 
@@ -177,8 +177,13 @@ impl Preview {
             if !on_screen(target, screen) {
                 return None;
             }
+            // 主线程可在 DWM 注册两张缩略图期间绘制顶栏。
+            let bars = pages::Bars::request(*mon, target);
             Slide::new(active, target).map(|mut slide| {
-                slide.prepare_pages(*mon, target, spaces && active.is_invalid());
+                slide.bars = bars.and_then(|rx| pages::Bars::receive(rx));
+                if spaces && active.is_invalid() {
+                    slide.prepare_desktop(*mon);
+                }
                 slide
             })
         };
@@ -215,7 +220,7 @@ impl Preview {
             let now = Instant::now();
             let dt = self
                 .last_frame
-                .map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
+                .map_or(FIRST_STEP, |last| (now - last).as_secs_f32());
             let progress = advance(self.progress, self.goal, dt);
             if slide.present(self.route.left, progress) && DwmFlush().is_ok() {
                 self.speed = (progress - self.progress) / dt.max(0.001);

@@ -93,7 +93,6 @@ struct Request {
     target: isize,
     screen: isize,
     expanded: bool,
-    sampled: Option<Rgb>,
     reply: mpsc::Sender<(RECT, Vec<u32>)>,
 }
 // 在撤掉副本前让主线程处理前台事件并提交最新图标。超时不阻塞正常切换。
@@ -170,8 +169,11 @@ pub(super) struct Bars {
 }
 
 impl Bars {
-    /// 请求超时仍允许窗口横移；消息中不携带指针，过期回调不能写入已释放的画面。
-    pub(super) unsafe fn new(mon: win32::MonitorInfo, target: HWND) -> Option<Self> {
+    /// 在创建应用缩略图前通知主线程，让顶栏绘制与窗口准备并行。
+    pub(super) unsafe fn request(
+        mon: win32::MonitorInfo,
+        target: HWND,
+    ) -> Option<mpsc::Receiver<BarPixels>> {
         if mon.work.top <= mon.rect.top
             || mon.work.left != mon.rect.left
             || mon.work.right != mon.rect.right
@@ -179,24 +181,25 @@ impl Bars {
             return None;
         }
         let expanded = spaces::expanded(target, mon);
-        let sampled = if expanded {
-            Backdrop::caption(target, mon.work)
-        } else {
-            None
-        };
         let (reply, rx) = mpsc::channel();
         *REQUEST.lock().unwrap() = Some(Request {
             target: target.0 as isize,
             screen: mon.hmonitor.0 as isize,
             expanded,
-            sampled,
             reply,
         });
-        let result = post(RENDER_BAR)
-            .then(|| rx.recv_timeout(Duration::from_millis(60)).ok())
-            .flatten();
+        if !post(RENDER_BAR) {
+            REQUEST.lock().unwrap().take();
+            return None;
+        }
+        Some(rx)
+    }
+
+    /// 缩略图就绪后最多再等约一个 60Hz 刷新周期，主线程繁忙时优先让应用起滑。
+    pub(super) unsafe fn receive(rx: mpsc::Receiver<BarPixels>) -> Option<Self> {
+        let result = rx.recv_timeout(Duration::from_millis(16));
         REQUEST.lock().unwrap().take();
-        let (area, pixels) = result?;
+        let (area, pixels) = result.ok()?;
         Some(Self {
             outgoing: Backdrop::read(area)?,
             incoming: Backdrop::strip(area, &pixels)?,
@@ -213,13 +216,12 @@ impl Bars {
     }
 }
 
-/// 只有直接读到窗口画面时才算已完成取色，系统提示色和旧缓存仍需事后校对。
+/// 预览只使用上次确认的颜色或系统提示色，避免起滑前遮盖屏幕并同步等待多次合成。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreviewColor {
     screen: isize,
     target: isize,
     rgb: Rgb,
-    sampled: bool,
 }
 
 thread_local! {
@@ -238,17 +240,14 @@ fn preview_color(screen: isize, target: isize) -> Option<PreviewColor> {
         .filter(|p| p.screen == screen && p.target == target)
 }
 
-/// 交接时直接完成融合，不再从旧应用颜色插值。只对确实取到的目标免除首采和延迟复查。
+/// 交接先延续预览颜色，撤掉遮罩后由主线程的待取色队列校准后台主题变化。
 pub(crate) fn adopt(bar: &mut crate::topbar::TopBar, target: isize) {
     let preview = preview_color(bar.monitor.hmonitor.0 as isize, target);
     if let Some(p) = preview {
         bar.set_fused_target(Some(p.rgb), bar.desktop_base, true);
-        if p.sampled {
-            remember_color(target, p.rgb);
-        }
     }
     bar.fused_hwnd = target;
-    bar.color_dirty = !preview.is_some_and(|p| p.sampled);
+    bar.color_dirty = true;
 }
 
 /// 只抑制本次手势自身触发的复查，换窗口、换主题和新输入仍正常取色。
@@ -257,9 +256,10 @@ pub(crate) fn is_swipe_input(target: isize, input: u32) -> bool {
 }
 
 pub(crate) fn clear_preview() {
-    if let Some(p) = PREVIEW.get().filter(|p| {
-        p.sampled && !active() && unsafe { GetForegroundWindow() }.0 as isize == p.target
-    }) {
+    if let Some(p) = PREVIEW
+        .get()
+        .filter(|p| !active() && unsafe { GetForegroundWindow() }.0 as isize == p.target)
+    {
         HANDOFF_INPUT
             .set(crate::topbar::tray_popup::last_input_tick().map(|tick| (p.target, tick)));
     }
@@ -303,14 +303,12 @@ pub(crate) fn render(app: &mut App) {
         && cfg.adaptive_maximized_color
         && !color_sync::is_excluded(&window.exe, &cfg.adaptive_color_exclude)
     {
-        req.sampled
-            .or_else(|| {
-                COLORS.with_borrow(|colors| {
-                    colors
-                        .iter()
-                        .find(|item| item.0 == req.target && item.1 == window.pid)
-                        .map(|item| item.2)
-                })
+        COLORS
+            .with_borrow(|colors| {
+                colors
+                    .iter()
+                    .find(|item| item.0 == req.target && item.1 == window.pid)
+                    .map(|item| item.2)
             })
             .or_else(|| color_sync::caption_color_fallback(window.hwnd))
     } else {
@@ -364,7 +362,6 @@ pub(crate) fn render(app: &mut App) {
                 screen: req.screen,
                 target: req.target,
                 rgb,
-                sampled: req.sampled.is_some(),
             }));
         }
     }
@@ -378,6 +375,14 @@ mod tests {
         ui::IconPixels,
     };
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+
+    /// 主线程未应答时允许无顶栏起滑，迟到的绘制结果不能进入下一次预览。
+    #[test]
+    fn late_bar_reply_is_discarded() {
+        let (reply, rx) = mpsc::channel();
+        assert!(unsafe { Bars::receive(rx) }.is_none());
+        assert!(reply.send((RECT::default(), Vec::new())).is_err());
+    }
 
     /// 在真实分层窗口半程替换图标。旧帧、回拉和下一次绘制分别核对，不注册 AppBar。
     #[test]
@@ -449,25 +454,27 @@ mod tests {
                 assert!(app.tray_icons.insert_live_if_changed(key, px, generation));
                 let (reply, rx) = mpsc::channel();
                 // 首次使用缓存，之后让后台应用切换为浅色，再切回深色。
-                let sampled = match generation {
-                    1 => None,
-                    2 => Some(Rgb::new(226, 232, 240)),
-                    _ => Some(Rgb::new(18, 24, 32)),
+                let expected = match generation {
+                    1 => caption,
+                    2 => Rgb::new(226, 232, 240),
+                    _ => Rgb::new(18, 24, 32),
                 };
+                // 模拟前一次交接后的后台校准，预览不能把缓存当作实时采样。
+                if generation > 1 {
+                    remember_color(target, expected);
+                }
                 *REQUEST.lock().unwrap() = Some(Request {
                     target: app.hwnd.0 as isize,
                     screen,
                     expanded: true,
-                    sampled,
                     reply,
                 });
                 render(app);
                 let (area, data) = rx.recv().unwrap();
-                let expected = sampled.unwrap_or(caption);
                 assert_eq!(preview_color(screen, target).unwrap().rgb, expected);
                 let bar = &mut app.topbars[0];
                 adopt(bar, target);
-                assert_eq!(bar.color_dirty, sampled.is_none());
+                assert!(bar.color_dirty);
                 assert_eq!(bar.cur_fused, expected);
                 assert_eq!(bar.dark_text, expected.use_dark_text());
                 assert!(!bar.tick_color(16., 280));
@@ -522,7 +529,6 @@ mod tests {
                 target,
                 screen,
                 expanded: true,
-                sampled: None,
                 reply,
             });
             render(app);

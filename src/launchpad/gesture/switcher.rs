@@ -424,20 +424,16 @@ impl Slide {
         })
     }
 
-    /// 仅正式手势请求主线程生成目标顶栏。全屏窗口沿用整屏尺寸，不为顶栏压缩应用。
-    unsafe fn prepare_pages(&mut self, mon: win32::MonitorInfo, target: HWND, from_desktop: bool) {
-        self.bars = pages::Bars::new(mon, target);
-        if from_desktop {
-            // 桌面和当前顶栏在同一张原尺寸位图上，移动时只需一次提交。
-            let top = if self.bars.is_some() {
-                mon.rect.top
-            } else {
-                self.area.top
-            };
-            self.desktop = backdrop::Backdrop::read(RECT { top, ..self.area });
-            if self.desktop.is_some() {
-                pages::depart(mon.hmonitor.0 as isize);
-            }
+    /// 离开桌面时把当前顶栏与桌面一起定格，移动时只需一次提交。
+    unsafe fn prepare_desktop(&mut self, mon: win32::MonitorInfo) {
+        let top = if self.bars.is_some() {
+            mon.rect.top
+        } else {
+            self.area.top
+        };
+        self.desktop = backdrop::Backdrop::read(RECT { top, ..self.area });
+        if self.desktop.is_some() {
+            pages::depart(mon.hmonitor.0 as isize);
         }
     }
 
@@ -529,17 +525,31 @@ fn position(from: f32, to: f32, speed: f32, t: f32) -> f32 {
     from + (to - from) * eased
 }
 
-/// 首帧合成后开始计时，单次合成阻塞不能跳过中间整段横移。
+// 跟手和快划共用起步速度上限，首帧还没有实测刷新间隔，按 60Hz 估算。
+const DRAG_SPEED: f32 = 3.0;
+const FIRST_STEP: f32 = 1.0 / 60.0;
+
+/// 首帧提交后按合成间隔续播，单次合成阻塞不能跳过中间整段横移。
 unsafe fn animate(from: f32, to: f32, speed: f32, mut frame: impl FnMut(f32) -> bool) -> bool {
     // 跟手阶段已提交过非零起点，松手时直接续帧，不重复等待两个刷新周期。
     if from == to {
         return true;
     }
-    if from == 0.0 && (!frame(from) || DwmFlush().is_err()) {
-        return false;
-    }
+    // 快划可能只收到松手事件。沿用跟手首帧的速度和步长，避免显示静止帧后再等一次合成。
+    let (speed, mut elapsed) = if from == 0.0 {
+        if !frame(position(
+            from,
+            to,
+            DRAG_SPEED,
+            FIRST_STEP / duration(from, to),
+        )) {
+            return false;
+        }
+        (DRAG_SPEED, FIRST_STEP)
+    } else {
+        (speed, 0.0)
+    };
     let mut last = Instant::now();
-    let mut elapsed = 0.0;
     loop {
         if DwmFlush().is_err() {
             return false;
@@ -568,6 +578,21 @@ impl Drop for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 快划只收到确认时，首个提交就应可见移动，且不能超过跟手阶段单帧上限。
+    #[test]
+    fn quick_release_moves_on_first_frame() {
+        let mut first = None;
+        // 首帧即中断，不依赖本机合成器或刷新率。
+        let completed = unsafe {
+            animate(0.0, 1.0, 0.0, |p| {
+                first = Some(p);
+                false
+            })
+        };
+        assert!(!completed);
+        assert!((0.04..=0.08).contains(&first.unwrap()));
+    }
 
     /// 覆盖快划、停住松手、反向回弹和已接近终点的短行程。
     #[test]
@@ -830,16 +855,6 @@ mod tests {
                 for left in [true, false] {
                     let slide = Slide::new(black, white).unwrap();
                     assert!(slide.outgoing.is_some());
-                    // 即使白窗在黑窗后面或已最小化，也必须在滑入前读到白窗的颜色。
-                    if mode != 2 && left {
-                        let rgb = backdrop::Backdrop::caption(white, area);
-                        assert_eq!(
-                            rgb,
-                            Some(crate::topbar::color_sync::Rgb::new(255, 255, 255)),
-                            "模式 {mode}"
-                        );
-                        assert_eq!(sample(), before);
-                    }
                     // 停在不同进度逐帧取样，确认未松手时分界线随行程移动。
                     if mode == 0 {
                         for (progress, color) in
