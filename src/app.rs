@@ -2051,7 +2051,13 @@ impl App {
         let mut invalidate_sampling = false;
         for bar in &mut self.topbars {
             let hmon = bar.monitor.hmonitor.0 as isize;
-            if let Some(target_hwnd) = Self::bar_fusion_target(&self.snap, hmon, cfg) {
+            // 常驻时沿用桌面态的壁纸和文字对比度，同时撤销旧窗口的在途采样。
+            let target = if crate::dock::always_on(&self.docks, &self.config.dock, hmon) {
+                None
+            } else {
+                Self::bar_fusion_target(&self.snap, hmon, cfg)
+            };
+            if let Some(target_hwnd) = target {
                 if bar.fused_hwnd != target_hwnd || bar.mode != crate::topbar::ColorMode::Fused {
                     pages::adopt(bar, target_hwnd);
                 }
@@ -8594,6 +8600,44 @@ pub(crate) mod tests {
         }
         let mut guard = Cleanup(app);
         check(&mut guard.0);
+    }
+
+    /// 在真实常驻工作区内验证顶栏退回壁纸，并保留透明 Dock 供横滑测试取样。
+    pub(crate) fn with_transparent_dock(check: impl FnOnce()) {
+        with_test_dock(|app| {
+            app.config.dock.hide_mode = "always".into();
+            app.config.appearance.dock_material = "transparent".into();
+            let dock = &mut app.docks[0];
+            dock.relayout(&app.config.dock, &app.config.appearance);
+            let mon = dock.monitor;
+            let screen = mon.hmonitor.0 as isize;
+            let target = app.hwnd.0 as isize;
+            app.snap.maximized_windows.push(MaximizedWindow {
+                monitor: screen, hwnd: target, exe: "test.exe".into(), rect: mon.work,
+            });
+            let mut bar = TopBar::new(std::ptr::null_mut(), mon, &app.config.topbar, &app.config.appearance).unwrap();
+            bar.fused_hwnd = target;
+            bar.set_fused_target(Some(color_sync::Rgb::new(10, 20, 30)), bar.desktop_base, true);
+            app.topbars.push(bar);
+            app.color_sampling = Some((screen, target));
+            app.on_state_changed();
+            let mut bar = app.topbars.pop().unwrap();
+            assert!(app.color_sampling.is_none());
+            assert_eq!(bar.fused_hwnd, 0);
+            assert_eq!(bar.mode, crate::topbar::ColorMode::Glass);
+            assert_eq!(bar.dark_text, bar.desktop_dark_text);
+            app.docks[0].set_want_visible(true);
+            app.docks[0].show_t = 1.0;
+            app.render_dock(0);
+            let dock = &app.docks[0];
+            let cap = dock.capsule_screen_rect();
+            let work = crate::win32::primary_monitor().unwrap().work;
+            assert_eq!(cap.top - work.bottom, mon.rect.bottom - cap.bottom);
+            assert!(dock.window_visible);
+            check();
+            assert_eq!(crate::win32::primary_monitor().unwrap().work, work);
+            bar.destroy();
+        });
     }
 
     #[test]

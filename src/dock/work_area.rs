@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{
 use super::Dock;
 
 impl Dock {
-    /// 按静止胶囊顶边划分整屏工作区，排除悬停放大、提示框和显隐动画。
+    /// 按静止胶囊上下等距划分整屏工作区，排除悬停放大、提示框和显隐动画。
     pub(crate) fn sync_work_area(&mut self, visible: bool, recheck: bool) {
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -17,7 +17,8 @@ impl Dock {
             ..Default::default()
         };
         let screen = self.monitor.rect;
-        let top = self.win_rect.top + self.base_capsule_rect().top;
+        // 使用整段屏幕偏移，较大间距中超出覆盖窗的部分也要在上方留出。
+        let top = self.win_rect.top + self.base_capsule_rect().top - self.bottom_offset_px.max(0);
         if !visible
             || self.hide_mode != "always"
             || self.layout.capsule_h <= 0.0
@@ -42,7 +43,7 @@ impl Dock {
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut data);
         }
-        // 系统任务栏可能已经占去部分高度，只补齐到胶囊顶边。
+        // 系统任务栏可能已经占去部分高度，只补齐到上方留白边界。
         data.rc.top = top.min(data.rc.bottom);
         if self.reserved_bottom == Some(data.rc) {
             return;
@@ -117,7 +118,7 @@ mod tests {
         bar.sync_yield(&Default::default(), &config);
         let upper = primary_monitor().unwrap().work;
         let mut results = Vec::new();
-        for offset in [8, 20, 8] {
+        for offset in [8, 0, 20, 40, 8] {
             cfg.bottom_offset_dp = offset;
             dock.relayout(&cfg, &appearance);
             dock.sync_work_area(true, false);
@@ -125,7 +126,7 @@ mod tests {
             let top = mon.rect.bottom
                 - dock.icon_px()
                 - 2 * dock.pad_y_px()
-                - crate::win32::dp(offset, mon.dpi);
+                - 2 * crate::win32::dp(offset, mon.dpi);
             results.push((
                 primary_monitor().unwrap().work,
                 RECT {

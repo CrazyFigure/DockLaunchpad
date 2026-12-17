@@ -854,6 +854,41 @@ impl Surface {
         (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
     }
 
+    /// 透明托盘直接交给分层窗口与桌面合成，保留实时背景纹理，不复制屏幕像素。
+    pub fn fill_transparent_capsule(&mut self, r: &RECT, radius: f32, scale: f32, dark: bool, opacity: f32) {
+        let (l, t, right, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        let rad = radius.min((right - l).min(b - t) * 0.5);
+        let s = scale.max(0.75);
+        let pad = (5.0 * s).ceil() as i32;
+        let (x0, y0, x1, y1) = self.clamp_bounds(r.left - pad, r.top - pad, r.right + pad, r.bottom + pad);
+        // 薄烟灰与浅银底色共用细亮边。默认透明度下保留约八成背景。
+        let tint = if dark { (0.23, 0.24, 0.29) } else { (0.92, 0.94, 1.0) };
+        let alpha = opacity.clamp(0.2, 1.0) * if dark { 0.27 } else { 0.23 };
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            // 上下沿比两侧更亮，避免整圈白色描边。
+            let edge = ((2.0 * py - t - b) / (b - t).max(1.0)).abs().min(1.0);
+            let shine = 0.10 + 0.30 * edge * edge;
+            for x in x0..x1 {
+                let d = Self::sd_rrect(x as f32 + 0.5, py, l, t, right, b, rad);
+                if d > 0.5 {
+                    // 投影仅在外部衰减，不让黑色透过玻璃主体。
+                    let shadow = (1.0 - d / pad as f32).max(0.0);
+                    self.blend(x, y, (0.0, 0.0, 0.0, 0.17 * shadow * shadow));
+                    continue;
+                }
+                let coverage = (0.5 - d).min(1.0);
+                let rim = (d + 0.72 * s + 0.5).clamp(0.0, 1.0);
+                let glow = (1.0 + d / (4.0 * s)).max(0.0);
+                let light = shine * (rim + 0.18 * glow * glow) * coverage;
+                self.blend(x, y, (tint.0, tint.1, tint.2, alpha * coverage));
+                if light > 0.0 {
+                    self.blend(x, y, (1.0, 1.0, 1.0, light));
+                }
+            }
+        }
+    }
+
     /// 绘制光学「液态玻璃」圆角胶囊：
     /// 结合 SDF 边缘凸透镜折射、轻度棱镜色散、克制天光细边高光、温和背景提亮与外围柔和环境投影。
     pub fn fill_liquid_glass_capsule(
@@ -4928,6 +4963,30 @@ mod tests {
             &[(text_rc, "🔔 自动换行彩色文本测试")],
         ));
         target.release();
+    }
+
+    /// 透明材质必须保留真实背景、预乘通道和细亮边，且能随不透明度变化。
+    #[test]
+    fn transparent_capsule_preserves_alpha_and_rim() {
+        let mut pixels = vec![0u32; 240 * 120];
+        let mut sf = Surface { w: 240, h: 120, ptr: pixels.as_mut_ptr(), clip: None };
+        let cap = RECT { left: 20, top: 20, right: 220, bottom: 100 };
+        for dark in [true, false] {
+            for scale in [1.0, 1.5, 2.0] {
+                let mut previous = 0;
+                for opacity in [0.2, 0.78, 1.0] {
+                    pixels.fill(0);
+                    sf.fill_transparent_capsule(&cap, 16.0 * scale, scale, dark, opacity);
+                    let center = pixels[60 * 240 + 120] >> 24;
+                    assert!(center > previous && center < 80);
+                    previous = center;
+                    assert_eq!(pixels[0], 0);
+                    assert!(pixels[20 * 240 + 120] >> 24 > center);
+                    assert!(pixels[20 * 240 + 20] >> 24 < center);
+                    assert!(pixels.iter().all(|p| [0, 8, 16].iter().all(|shift| (p >> shift) & 255 <= p >> 24)));
+                }
+            }
+        }
     }
 
     #[test]

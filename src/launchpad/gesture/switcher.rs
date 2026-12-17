@@ -772,6 +772,17 @@ mod tests {
     #[test]
     #[ignore]
     fn native_two_page_preview() {
+        check_two_page_preview();
+    }
+
+    /// 用相同的双向取样验证上下均有 AppBar 时的裁剪与回弹。
+    #[test]
+    #[ignore = "需要 Explorer 桌面，临时改变工作区"]
+    fn native_transparent_dock_swipe() {
+        crate::app::tests::with_transparent_dock(check_two_page_preview);
+    }
+
+    fn check_two_page_preview() {
         use windows::Win32::Graphics::Gdi::*;
         use windows::Win32::System::{ProcessStatus::*, Threading::*};
         let _lock = win32::FOREGROUND_TEST_LOCK.lock().unwrap();
@@ -869,6 +880,7 @@ mod tests {
                 }
                 for left in [true, false] {
                     let slide = Slide::new(black, white).unwrap();
+                    assert_eq!(slide.area, area);
                     assert!(slide.outgoing.is_some());
                     // 停在不同进度逐帧取样，确认未松手时分界线随行程移动。
                     if mode == 0 {

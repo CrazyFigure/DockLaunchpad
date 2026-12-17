@@ -201,7 +201,9 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
     let alpha = 1.0;
     let fg_alpha = 1.0;
 
-    if is_liquid_glass {
+    if ctx.appearance.dock_material == "transparent" {
+        sf.fill_transparent_capsule(&cap_f, rad, s_dpi, dark, ctx.appearance.opacity);
+    } else if is_liquid_glass {
         let top_col = (top_rgb.r as f32 / 255.0, top_rgb.g as f32 / 255.0, top_rgb.b as f32 / 255.0, 1.0);
         let bot_col = (bot_rgb.r as f32 / 255.0, bot_rgb.g as f32 / 255.0, bot_rgb.b as f32 / 255.0, 1.0);
         let colors = (dark, top_rgb, bot_rgb);

@@ -302,7 +302,9 @@ pub(crate) fn render(app: &mut App) {
         return;
     };
     let cfg = &app.config.topbar;
+    // 预览和真实顶栏使用同一规则，避免滑入时闪现缓存的标题栏色。
     let color = if req.expanded
+        && !crate::dock::always_on(&app.docks, &app.config.dock, req.screen)
         && cfg.adaptive_maximized_color
         && !color_sync::is_excluded(&window.exe, &cfg.adaptive_color_exclude)
     {
@@ -527,6 +529,23 @@ mod tests {
             assert_eq!(show(true, 0.0), red);
             assert_eq!(show(false, 0.5), green);
             assert_eq!(show(false, 0.0), red);
+            // 常驻模式即使已有标题栏缓存和预取色，左右切换也应保留桌面像素。
+            app.config.dock.hide_mode = "always".into();
+            assert!(!crate::dock::always_on(&app.docks, &app.config.dock, screen + 1));
+            let (reply, rx) = mpsc::channel();
+            *REQUEST.lock().unwrap() = Some(Request {
+                target,
+                screen,
+                expanded: true,
+                hint: Some(caption),
+                reply,
+            });
+            render(app);
+            let (_, pixels) = rx.recv().unwrap();
+            let bar = &app.topbars[0];
+            let center = (bar.height / 2 * mon.width() + mon.width() / 2) as usize;
+            assert_eq!(pixels[center], bar.desktop_bgra[center]);
+            assert_eq!(preview_color(screen, target), None);
             // 隐藏顶栏时请求必须立即返回，不能复用上次目标的条带。
             app.topbars[0].visible = false;
             let (reply, rx) = mpsc::channel();

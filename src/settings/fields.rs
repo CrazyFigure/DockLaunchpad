@@ -84,7 +84,7 @@ const DISPLAY_DOCK: Options = &[("primary", "仅主屏"), ("cursor", "跟随鼠�
 const DISPLAY_BAR: Options = &[("primary", "仅主屏"), ("all", "所有屏")];
 const HIDE_MODE: Options = &[("smart_maximized", "智能避让"), ("always", "始终显示"), ("auto", "自动隐藏")];
 const THEME: Options = &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
-const DOCK_MATERIAL: Options = &[("liquid_glass", "液态玻璃"), ("classic", "经典磨砂")];
+const DOCK_MATERIAL: Options = &[("liquid_glass", "液态玻璃"), ("classic", "经典磨砂"), ("transparent", "透明玻璃")];
 const ROUNDNESS: Options = &[("macos", "圆角"), ("none", "原始")];
 const ACCENT: Options = &[
     ("system", "系统"),
@@ -238,7 +238,7 @@ impl Field {
             Field::HotkeyDock => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyTopbar => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyRestore => "由守护进程监听，主进程卡死或崩溃时也能呼出任务栏。",
-            Field::DockHideMode => "智能避让：有最大化窗口时下沉，鼠标触底呼出。",
+            Field::DockHideMode => "智能避让时触底呼出。始终显示时上下等距，顶栏保留桌面背景。",
             Field::TriggerEdge => "屏幕底部可触发 Dock 浮出的边缘高度。",
             Field::MagnifyRange => "悬停时两侧受波浪影响的图标数量。",
             Field::ShowLaunchpad => "在 Dock 栏最左侧展示启动台快捷入口，点击切换启动台覆盖面板。",
@@ -260,7 +260,7 @@ impl Field {
             Field::GestureSpaces => "鼠标右键横滑与触控板三指横滑共用：最大化和全屏窗口各占一项，最小化后仍保留；切到桌面时收起本屏大窗口，关闭后按应用切换。",
             Field::GesturesSwapLr => "鼠标右键横滑与触控板三指横滑共用：默认左滑前进，右键下左折切到右侧桌面；启用后左右方向同时反转。",
             Field::GesturesThreshold => "动作形态与有效轨迹最低匹配度（50%–95%，默认 70%）；越高越防误触。",
-            Field::DockMaterial => "液态玻璃：通透光学折射与菲涅尔亮边；经典磨砂：纯净柔和半透明托盘。",
+            Field::DockMaterial => "透明玻璃保留背景细节和细亮边，液态玻璃带折射，经典磨砂更柔和。",
             Field::Opacity => "调节顶部栏壁纸融合通透度与 Dock 托盘不透明度。",
             Field::AccentColor => "自定义控件与高亮强调色，选择首项自动跟随 Windows 主题色。",
             Field::ReduceMotion => "关闭波浪弹簧与显隐滑动动画。",
@@ -603,6 +603,10 @@ mod tests {
         Field::DockMaterial.set_choice(&mut cfg, 1);
         assert_eq!(cfg.appearance.dock_material, "classic");
         assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(1));
+        Field::DockMaterial.set_choice(&mut cfg, 2);
+        cfg = cfg.normalized();
+        assert_eq!(cfg.appearance.dock_material, "transparent");
+        assert_eq!(Field::DockMaterial.get_choice(&cfg).map(|(i, _)| i), Some(2));
         Field::DockMaterial.set_from(&mut cfg, &Config::default());
         assert_eq!(cfg.appearance.dock_material, "liquid_glass");
 

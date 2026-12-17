@@ -204,6 +204,12 @@ fn register_classes(hinst: windows::Win32::Foundation::HINSTANCE) {
     }
 }
 
+/// 常驻 Dock 与同屏顶栏成对显示，其他屏仍可跟随最大化窗口取色。
+pub(crate) fn always_on(docks: &[Dock], cfg: &DockCfg, monitor: isize) -> bool {
+    cfg.enabled && cfg.hide_mode == "always"
+        && docks.iter().any(|dock| dock.monitor.hmonitor.0 as isize == monitor)
+}
+
 impl Dock {
     pub fn new(
         app_ptr: *mut crate::app::App,

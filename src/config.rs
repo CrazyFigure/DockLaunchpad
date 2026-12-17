@@ -659,7 +659,7 @@ impl GesturesCfg {
 pub struct Appearance {
     /// system | light | dark
     pub theme: String,
-    /// liquid_glass | classic
+    /// liquid_glass | classic | transparent
     pub dock_material: String,
     pub opacity: f32,
     pub dock_corner_radius_dp: i32,
@@ -689,7 +689,7 @@ impl Appearance {
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();
         }
-        if !matches!(self.dock_material.as_str(), "liquid_glass" | "classic") {
+        if !matches!(self.dock_material.as_str(), "liquid_glass" | "classic" | "transparent") {
             self.dock_material = "liquid_glass".into();
         }
         if !self.opacity.is_finite() {
