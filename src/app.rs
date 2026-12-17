@@ -1095,6 +1095,8 @@ pub struct App {
     pub taskbar: TaskbarController,
     touchpad: crate::touchpad::Pad,
     pub guard_handle: Option<HANDLE>,
+    /// 心跳超时后新拉起的守护，握手前不能用于任务栏或触控板接管。
+    pending_guard: Option<(std::process::Child, Instant)>,
     pub docks: Vec<Dock>,
     pub topbars: Vec<TopBar>,
     topbar_work_area: WorkAreaWindows,
@@ -1122,6 +1124,8 @@ pub struct App {
     pub trash_full: bool,
     /// 清空及状态回读期间只允许一个回收站工作线程。
     trash_empty_worker: Option<JoinHandle<bool>>,
+    /// 文件清理期间 Shell 查询可能很慢，最多保留一个在途查询，清空操作优先。
+    trash_query: Option<JoinHandle<bool>>,
     pub last_frame: Instant,
     pub frame_on: bool,
     pub edge_timer_on: bool,
@@ -1305,6 +1309,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
         taskbar,
         touchpad: Default::default(),
         guard_handle: None,
+        pending_guard: None,
         docks: Vec::new(),
         topbars: Vec::new(),
         topbar_work_area: WorkAreaWindows::default(),
@@ -1329,6 +1334,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
         hide_at: None,
         trash_full: false,
         trash_empty_worker: None,
+        trash_query: None,
         last_frame: Instant::now(),
         frame_on: false,
         edge_timer_on: false,
@@ -1396,13 +1402,23 @@ pub fn run(launch: StartupLaunch) -> i32 {
         let mut msg = MSG::default();
         loop {
             // BOOL > 0：取到消息；0：WM_QUIT；-1：出错
+            let waiting = Instant::now();
             let r = GetMessageW(&mut msg, None, 0, 0);
             if r.0 <= 0 {
                 break;
             }
+            // 只记录慢消息的编号和定时器，不记录输入内容。区分取消息停顿与处理器阻塞。
+            let dispatch = Instant::now();
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
             (*ptr).beat();
+            let wait = dispatch.duration_since(waiting);
+            let elapsed = dispatch.elapsed();
+            if wait.max(elapsed) >= Duration::from_secs(2) {
+                let timer = if msg.message == WM_TIMER { msg.wParam.0 } else { 0 };
+                crate::log::log(&format!("主循环延迟: 消息={:#x} 定时器={timer} 取消息={}ms 处理={}ms",
+                    msg.message, wait.as_millis(), elapsed.as_millis()));
+            }
         }
     }
     // 无论通过 WM_CLOSE 还是菜单退出，此处 hwnd 可能已销毁，直接通过 ptr 调用幂等 shutdown
@@ -1453,7 +1469,7 @@ impl App {
         self.rebuild_bars();
         // 首次启动立刻刷新顶部栏时钟/电量/音量/网络/输入法状态
         self.refresh_status(true);
-        self.trash_full = items::recycle_bin_full();
+        self.query_trash();
         self.tray.add();
         self.spawn_guard();
         self.sync_touchpad();
@@ -1477,7 +1493,8 @@ impl App {
         }
     }
 
-    fn spawn_guard(&mut self) {
+    /// 初次启动和恢复使用相同的父进程、紧急热键及运行权限。
+    fn start_guard(&self) -> std::io::Result<std::process::Child> {
         let mut cmd = std::process::Command::new(crate::win32::exe_path());
         cmd.arg("--guard")
             .arg("--parent-pid")
@@ -1485,7 +1502,15 @@ impl App {
             .arg("--hotkey")
             .arg(&self.config.general.emergency_restore_hotkey)
             .creation_flags(CREATE_NO_WINDOW);
-        match cmd.spawn() {
+        cmd.spawn()
+    }
+
+    fn spawn_guard(&mut self) {
+        // 用户更改紧急热键时，先撤销尚未握手的旧配置实例。
+        if let Some((mut pending, _)) = self.pending_guard.take() {
+            let _ = pending.kill();
+        }
+        match self.start_guard() {
             Ok(child) => {
                 let pid = child.id();
                 let handle = HANDLE(child.into_raw_handle());
@@ -3801,8 +3826,75 @@ impl App {
         render(dock, &mut ctx);
     }
 
+    /// 超时交接只重建一次。下一轮 UI 定时器再验收新进程，避免在刚恢复的 UI 上轮询等待。
+    fn check_guard(&mut self, launch: impl FnOnce(&Self) -> std::io::Result<std::process::Child>) {
+        if self.exiting {
+            return;
+        }
+        if let Some((mut child, started)) = self.pending_guard.take() {
+            let alive = matches!(child.try_wait(), Ok(None));
+            let ready = alive && unsafe { FindWindowW(w!("DockLaunchpadGuard"), w!("DockLaunchpadGuardReady")) }
+                .is_ok_and(|hwnd| taskbar::window_pid(hwnd) == child.id());
+            if ready {
+                self.guard_handle = Some(HANDLE(child.into_raw_handle()));
+                self.sync_touchpad();
+                self.sync_promoted_tray_items();
+                // 由本轮 on_slow 的统一入口按最新配置、用户暂停状态和实际覆盖屏幕接管。
+                crate::log::log("心跳恢复，新守护进程已就绪");
+            } else if alive && started.elapsed() < Duration::from_secs(5) {
+                self.pending_guard = Some((child, started));
+            } else {
+                let _ = child.kill();
+                self.taskbar.paused = true;
+                crate::log::log("守护进程重建未就绪，保留原生任务栏");
+            }
+            return;
+        }
+        let Some(h) = self.guard_handle else { return };
+        let mut code = 0;
+        unsafe {
+            if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                return;
+            }
+            let _ = windows::Win32::System::Threading::GetExitCodeProcess(h, &mut code);
+            let _ = CloseHandle(h);
+        }
+        self.guard_handle = None;
+        self.sync_touchpad();
+        // 原守护可能只完成了部分恢复。交还旧窗口及托盘所有权，避免沿用失效的隐藏记录。
+        let temporary = self.taskbar.temporary_show();
+        self.taskbar.restore_all();
+        self.tray_promotions.restore_all(&self.store);
+        if code != crate::guard::HANG_EXIT as u32 {
+            self.taskbar.paused = true;
+            crate::log::log(&format!("守护进程已退出，恢复任务栏并暂停隐藏，退出码={code}"));
+            return;
+        }
+        // 保留用户主动显示任务栏的选择，自动接管不能覆盖手动暂停或紧急恢复。
+        self.taskbar.paused |= temporary;
+        crate::log::log("主线程已恢复响应，心跳超时后重建守护进程");
+        match launch(self) {
+            Ok(child) => self.pending_guard = Some((child, Instant::now())),
+            Err(e) => {
+                self.taskbar.paused = true;
+                crate::log::log(&format!("重建守护进程失败: {e}"));
+            }
+        }
+    }
+
+    /// 初始和定期查询都不占用消息线程，慢查询返回前不再追加任务。
+    fn query_trash(&mut self) {
+        if self.trash_query.is_none() && self.trash_empty_worker.is_none() {
+            self.trash_query = std::thread::Builder::new().name("recycle-bin-query".into()).spawn(|| {
+                let _com = crate::win32::ComGuard::enter();
+                items::recycle_bin_full()
+            }).ok();
+        }
+    }
+
     fn on_slow(&mut self) {
         self.slow_ticks += 1;
+        self.check_guard(Self::start_guard);
         // 1Hz 校对顶部栏自身 mouse_in 状态，防止系统偶发漏发顶部栏 WM_MOUSELEAVE 导致悬停高亮或重入同步失效
         let cur_pt = cursor_pos();
         let cur_over = unsafe { WindowFromPoint(cur_pt) };
@@ -3829,19 +3921,6 @@ impl App {
             self.dismiss_overlays_on_foreground_change();
             self.ensure_frame();
         }
-        // 守护进程意外退出：先恢复任务栏，本会话暂停隐藏
-        if let Some(h) = self.guard_handle {
-            unsafe {
-                if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
-                    crate::log::log("守护进程已退出，恢复任务栏并暂停隐藏");
-                    let _ = CloseHandle(h);
-                    self.guard_handle = None;
-                    self.sync_touchpad();
-                    self.taskbar.restore_all();
-                    self.taskbar.paused = true;
-                }
-            }
-        }
         // 临时显示任务栏到期
         if let Some(t) = self.temp_show_until {
             if t <= Instant::now() {
@@ -3866,11 +3945,14 @@ impl App {
         // 只回收已完成的线程。清空期间跳过定期查询，避免主线程等待同一个 Shell 操作。
         let trash_full = if self.trash_empty_worker.as_ref().is_some_and(|worker| worker.is_finished()) {
             self.trash_empty_worker.take().and_then(|worker| worker.join().ok())
-        } else if self.trash_empty_worker.is_none() && self.slow_ticks % 5 == 0 {
-            Some(items::recycle_bin_full())
+        } else if self.trash_query.as_ref().is_some_and(|worker| worker.is_finished()) {
+            self.trash_query.take().and_then(|worker| worker.join().ok())
         } else {
             None
         };
+        if self.slow_ticks % 5 == 0 {
+            self.query_trash();
+        }
         if let Some(full) = trash_full.filter(|&full| full != self.trash_full) {
             self.trash_full = full;
             for d in &mut self.docks {
@@ -4735,7 +4817,11 @@ impl App {
                 // 多屏 Dock 共用同一清空操作，避免重复启动系统对话框。
                 if self.trash_empty_worker.is_none() {
                     match items::spawn_empty_recycle_bin() {
-                        Ok(worker) => self.trash_empty_worker = Some(worker),
+                        Ok(worker) => {
+                            // 不等待旧查询，也不允许清空前的结果覆盖清空后的回读。
+                            self.trash_query = None;
+                            self.trash_empty_worker = Some(worker);
+                        }
                         Err(e) => crate::log::log(&format!("无法启动回收站清空线程: {e}")),
                     }
                 }
@@ -7650,6 +7736,45 @@ pub(crate) mod tests {
     use crate::config::TopbarCfg;
     use crate::monitor::MaximizedWindow;
 
+    /// 先 cargo build。用真实守护进程断开心跳，测试实例不隐藏桌面任务栏，也不注册全局快捷键。
+    #[test]
+    #[ignore]
+    fn guard_rearms_after_ui_stall() {
+        let _lock = crate::win32::FOREGROUND_TEST_LOCK.lock().unwrap();
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let binary = exe.parent().unwrap().parent().unwrap().join("DockLaunchpad.exe");
+        let launch = |_: &App| std::process::Command::new(&binary)
+            .args(["--guard", "--parent-pid", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        with_test_dock(|app| unsafe {
+            app.config.gestures.touchpad = false;
+            UI_HEARTBEAT.set(Some(Heartbeat::create(pid).unwrap()));
+            let old = launch(app).unwrap();
+            let h = HANDLE(old.into_raw_handle());
+            app.guard_handle = Some(h);
+            assert_eq!(WaitForSingleObject(h, crate::guard::HEARTBEAT_TIMEOUT_MS + 8000), WAIT_OBJECT_0);
+            app.check_guard(launch);
+            assert!(app.guard_handle.is_none() && app.pending_guard.is_some());
+            // 恢复消息循环，必须先观察到新的心跳握手才能解除接管门禁。
+            for _ in 0..50 {
+                signal_ui_heartbeat();
+                std::thread::sleep(Duration::from_millis(100));
+                app.check_guard(launch);
+                if app.guard_handle.is_some() { break; }
+            }
+            let new = app.guard_handle.expect("新守护应通过握手");
+            assert!(!app.taskbar.paused);
+            // 非超时退出不能循环拉起或重新隐藏任务栏。
+            TerminateProcess(new, 1).unwrap();
+            assert_eq!(WaitForSingleObject(new, 3000), WAIT_OBJECT_0);
+            app.check_guard(|_| panic!("意外退出不应自动接管"));
+            assert!(app.guard_handle.is_none() && app.pending_guard.is_none() && app.taskbar.paused);
+            UI_HEARTBEAT.set(None);
+        });
+    }
+
     /// 在交互桌面验证原生选择框的嵌套消息循环，超过守护超时后选中测试程序并返回。
     #[test]
     #[ignore]
@@ -8511,6 +8636,7 @@ pub(crate) mod tests {
             taskbar,
             touchpad: Default::default(),
             guard_handle: None,
+            pending_guard: None,
             docks: vec![dock],
             topbars: Vec::new(),
             topbar_work_area: WorkAreaWindows::default(),
@@ -8535,6 +8661,7 @@ pub(crate) mod tests {
             hide_at: None,
             trash_full: false,
             trash_empty_worker: None,
+            trash_query: None,
             last_frame: Instant::now(),
             frame_on: false,
             edge_timer_on: false,

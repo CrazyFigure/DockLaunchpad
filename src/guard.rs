@@ -23,6 +23,8 @@ use crate::taskbar::{RecoveryRecord, WM_APP_TASKBAR_RESHOW};
 const EVENT_SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
 
 pub const HEARTBEAT_TIMEOUT_MS: u32 = 10_000;
+/// 只有心跳超时允许主程序自行重建守护。恢复是否已经完成不改变触发原因。
+pub const HANG_EXIT: i32 = 0x444c01;
 const HOTKEY_ID: i32 = 7101;
 
 pub fn heartbeat_event_name(pid: u32) -> String {
@@ -84,6 +86,11 @@ fn exit_reason(pending: Option<bool>, has_promotions: bool) -> Reason {
     }
 }
 
+/// 区分守护主动交接和手动恢复、异常退出，避免普通错误码触发自动隐藏。
+fn recovery_exit(reason: Reason, restored: bool) -> i32 {
+    if reason == Reason::Hang { HANG_EXIT } else { i32::from(!restored) }
+}
+
 struct GuardCtx {
     reason: Option<Reason>,
 }
@@ -141,11 +148,11 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
         .unwrap_or_default();
         let ctx = Box::new(GuardCtx { reason: None });
         let ctx_ptr = Box::into_raw(ctx) as isize;
+        let mut awaiting_beat = false;
         if !hwnd.is_invalid() {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
-            if let Some(spec) = hotkey {
-                hotkey::register(hwnd, HOTKEY_ID, spec);
-            }
+            // 重新接管时必须等心跳和已配置的紧急快捷键都就绪，不能只看窗口是否创建。
+            awaiting_beat = hotkey.is_none_or(|spec| hotkey::register(hwnd, HOTKEY_ID, spec));
         }
 
         let mut last_beat = std::time::Instant::now();
@@ -175,14 +182,19 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
             }
             if heartbeat.is_some() && r == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 // 心跳到达，重置计时
+                if awaiting_beat {
+                    awaiting_beat = SetWindowTextW(hwnd, w!("DockLaunchpadGuardReady")).is_err();
+                }
                 last_beat = std::time::Instant::now();
                 continue;
             }
             if last_beat.elapsed() > Duration::from_millis(HEARTBEAT_TIMEOUT_MS as u64) {
+                crate::log::log(&format!("guard: 主进程 {parent_pid} 心跳超时，间隔 {}ms", last_beat.elapsed().as_millis()));
                 break Reason::Hang;
             }
         };
-        let _ = ctx_ptr;
+        // 已进入恢复流程的窗口即使仍在显示提示，也不能再通过主程序的握手。
+        let _ = SetWindowTextW(hwnd, w!("DockLaunchpadGuardStopping"));
         // 即使任务栏没有恢复记录，触控板仍可能处于接管状态。
         crate::touchpad::recover(Some(parent_pid));
         match reason {
@@ -198,7 +210,7 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                         }
                         if !rec.restore() {
                             crate::log::log("guard: Windows 任务栏尚未完成恢复，保留记录");
-                            return 1;
+                            return recovery_exit(reason, false);
                         }
                         // 恢复耗时期间可能已有新实例接管，不能清除新会话的记录。
                         if reason == Reason::PendingRestore && !rec.abnormal_pause
@@ -207,17 +219,14 @@ pub fn run(parent_pid: u32, hotkey: Option<HotkeySpec>) -> i32 {
                             RecoveryRecord::clear(&store);
                         }
                         crate::log::log(&format!("guard: 触发任务栏恢复 ({reason:?})"));
-                        if reason == Reason::Hang {
-                            notify("DockLaunchpad 无响应，已自动恢复 Windows 任务栏。");
-                        } else if reason == Reason::Hotkey {
+                        // 超时后必须立即退出交接，模态提示会让已恢复的主程序一直等不到退出信号。
+                        if reason == Reason::Hotkey {
                             notify("已按紧急恢复快捷键恢复 Windows 任务栏。");
                         }
-                        0
+                        recovery_exit(reason, true)
                     }
-                    None => {
-                        // 没有记录说明主进程已自行恢复
-                        0
-                    }
+                    // 未隐藏任务栏时也要恢复守护能力，例如触控板接管。
+                    None => recovery_exit(reason, true),
                 }
             }
         }
@@ -253,6 +262,16 @@ unsafe extern "system" fn guard_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod exit_tests {
     use super::*;
+
+    #[test]
+    fn only_heartbeat_timeout_allows_rearming() {
+        for restored in [false, true] {
+            assert_eq!(recovery_exit(Reason::Hang, restored), HANG_EXIT);
+            for reason in [Reason::Hotkey, Reason::PendingRestore, Reason::Crash, Reason::CleanExit] {
+                assert_ne!(recovery_exit(reason, restored), HANG_EXIT);
+            }
+        }
+    }
 
     #[test]
     fn normal_restore_handoff_does_not_trigger_crash_pause() {
