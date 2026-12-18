@@ -141,9 +141,12 @@ pub struct General {
     pub taskbar_autohide: bool,
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
-    /// 是否以管理员权限运行以兼容管理员窗口手势（默认关闭）。
-    #[serde(default)]
+    /// 是否以管理员权限运行以兼容管理员窗口手势（默认开启）。
+    #[serde(default = "default_true")]
     pub elevate_for_admin_windows: bool,
+    /// 旧配置缺少标记时仅开启一次，之后保留用户手动关闭的选择。
+    #[serde(default)]
+    pub admin_default_migrated: bool,
     pub toggle_launchpad_hotkey: String,
     pub toggle_dock_hotkey: String,
     pub toggle_topbar_hotkey: String,
@@ -161,7 +164,8 @@ impl Default for General {
             hide_taskbar_on_start: true,
             taskbar_autohide: true,
             auto_check_update: true,
-            elevate_for_admin_windows: false,
+            elevate_for_admin_windows: true,
+            admin_default_migrated: true,
             toggle_launchpad_hotkey: "Ctrl+Alt+Shift+A".into(),
             toggle_dock_hotkey: "Ctrl+Alt+Shift+D".into(),
             toggle_topbar_hotkey: "Ctrl+Alt+Shift+T".into(),
@@ -194,6 +198,10 @@ impl General {
             || crate::hotkey::parse(&self.emergency_restore_hotkey).is_none()
         {
             self.emergency_restore_hotkey = "Ctrl+Alt+Shift+F12".into();
+        }
+        if !self.admin_default_migrated {
+            self.elevate_for_admin_windows = true;
+            self.admin_default_migrated = true;
         }
         if !self.remote_presets_migrated {
             crate::remote_apps::enable_presets(&mut self.remote_apps);
@@ -1000,7 +1008,8 @@ impl Store {
         let p = self.config_path();
         // 仅在主配置读取成功时写回迁移结果，避免损坏的主文件覆盖有效备份。
         if let Some(config) = read_json::<Config>(&p, "配置") {
-            let needs_migration = !config.dock.delay_defaults_migrated
+            let needs_migration = !config.general.admin_default_migrated
+                || !config.dock.delay_defaults_migrated
                 || !config.appearance.transparent_glass_migrated;
             let config = config.normalized();
             if needs_migration {
@@ -1091,6 +1100,30 @@ mod tests {
         assert_eq!(c.launchpad.grid_cols, 10);
         assert_eq!(c.gestures.threshold, 50);
         assert_eq!(c.schema_version, SCHEMA_VERSION);
+    }
+
+    /// 单独触发管理员模式迁移，验证新装默认值、升级写回与后续手动关闭。
+    #[test]
+    fn admin_mode_defaults_on_and_migrates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let defaults = store.load_config();
+        assert!(defaults.general.elevate_for_admin_windows);
+        assert!(defaults.general.admin_default_migrated);
+
+        let mut old = serde_json::to_value(defaults).unwrap();
+        old["general"].as_object_mut().unwrap().remove("admin_default_migrated");
+        old["general"]["elevate_for_admin_windows"] = false.into();
+        std::fs::write(store.config_path(), old.to_string()).unwrap();
+        let mut cfg = store.load_config();
+        assert!(cfg.general.elevate_for_admin_windows);
+        let saved: Config = serde_json::from_slice(&std::fs::read(store.config_path()).unwrap()).unwrap();
+        assert!(saved.general.admin_default_migrated);
+        assert!(saved.general.elevate_for_admin_windows);
+
+        cfg.general.elevate_for_admin_windows = false;
+        assert!(store.save_config(&cfg));
+        assert!(!store.load_config().general.elevate_for_admin_windows);
     }
 
     /// 覆盖旧版本所有材质和已完成其他迁移的配置，确认首次落盘后不再重置。

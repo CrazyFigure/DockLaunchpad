@@ -4145,7 +4145,7 @@ mod tests {
         assert!(collapsed.contains(&Row::Section("全局快捷键")));
         assert!(collapsed.contains(&Row::MoreToggle(false)));
         assert!(!collapsed.contains(&Row::Exclude));
-        assert!(!collapsed.contains(&Row::Toggle(Field::ElevateAdmin)));
+        assert!(collapsed.contains(&Row::Toggle(Field::ElevateAdmin)));
         assert!(!collapsed.contains(&Row::Toggle(Field::ReduceMotion)));
 
         for field in [Field::Theme, Field::AccentColor, Field::DockMaterial, Field::Opacity, Field::DockRadius] {
@@ -4172,6 +4172,23 @@ mod tests {
         assert_eq!(all, expanded);
         assert!(all.contains(&Row::Toggle(Field::ReduceMotion)));
         assert!(all.contains(&Row::Toggle(Field::ElevateAdmin)));
+    }
+
+    /// 常用项在收起时可见，展开后也只出现一次。
+    #[test]
+    fn frequent_settings_stay_above_more() {
+        for (page, row) in [
+            (Page::General, Row::Toggle(Field::ElevateAdmin)),
+            (Page::Dock, Row::Choice(Field::ShowDelay)),
+            (Page::Dock, Row::Choice(Field::HideDelay)),
+            (Page::Dock, Row::Choice(Field::BottomOffset)),
+            (Page::Topbar, Row::Choice(Field::ColorSpeed)),
+            (Page::Launchpad, Row::Choice(Field::LpScanInterval)),
+        ] {
+            let rows = pages::rows(page, false);
+            assert!(rows.iter().take_while(|r| **r != Row::MoreToggle(false)).any(|r| *r == row));
+            assert_eq!(pages::rows(page, true).iter().filter(|r| **r == row).count(), 1);
+        }
     }
 
     // 确认各带「更多设置」的页面默认收起且可独立展开，「更多设置」与底部恢复默认各自独立成卡，且折叠状态下仍可全量重置。
@@ -4234,7 +4251,7 @@ mod tests {
         }
 
         // 验证即使「更多设置」处于收起状态，重置当前页仍能恢复折叠区内的配置项
-        cfg.general.elevate_for_admin_windows = true;
+        cfg.general.elevate_for_admin_windows = false;
         cfg.general.remote_apps.clear();
         cfg.appearance.reduce_motion = true;
         cfg.appearance.theme = "dark".into();
@@ -4245,7 +4262,7 @@ mod tests {
         cfg.launchpad.scan_interval_secs = 0;
 
         reset_page_fields(Page::General, &mut cfg, &Config::default());
-        assert!(!cfg.general.elevate_for_admin_windows);
+        assert!(cfg.general.elevate_for_admin_windows);
         assert!(!cfg.general.remote_apps.is_empty());
         assert!(!cfg.appearance.reduce_motion);
         assert_eq!(cfg.appearance.theme, "system");
