@@ -1365,7 +1365,7 @@ impl Renderer {
             .max(layout.settings_btn.bottom)
             .max(layout.add_btn.bottom)
             .max(layout.new_folder_btn.bottom);
-        let need_top_bar = paint_rc.top <= top_bar_bottom + 2 || f.open_folder.is_some() || f.drag_ghost.is_some();
+        let need_top_bar = paint_rc.top <= top_bar_bottom + 2 || f.open_folder.is_some();
 
         if need_top_bar {
             // 1. 顶部磨砂搜索胶囊（空框时由编辑框统一居中画放大镜与「搜索」，有输入时放大镜固定左侧）
@@ -1567,7 +1567,7 @@ impl Renderer {
             );
         }
 
-        // 7. 展开文件夹浮层（居中玻璃卡片）
+        // 7. 展开文件夹浮层（居中实时磨砂玻璃卡片）
         if let Some(of) = &f.open_folder {
             let full = RECT {
                 left: 0,
@@ -1575,22 +1575,49 @@ impl Renderer {
                 right: layout.w,
                 bottom: layout.h,
             };
-            surface.fill_rect(&full, (0.03, 0.05, 0.10, 0.34));
+            surface.fill_rect(&full, (0.02, 0.04, 0.08, 0.22));
             let card = &of.layout.card;
-            let shadow = RECT {
+            let card_rad = 22.0 * s;
+            // 先对底层画面采样模糊，再绘制外投影，最后合成圆角磨砂底图，避免投影渗入玻璃边缘造成发黑
+            let backdrop_blur = sample_rrect_backdrop_blur(&surface, card, s);
+            let shadow_outer = RECT {
+                left: card.left - (4.0 * s).round() as i32,
+                top: card.top + (4.0 * s).round() as i32,
+                right: card.right + (4.0 * s).round() as i32,
+                bottom: card.bottom + (14.0 * s).round() as i32,
+            };
+            surface.fill_rrect(&shadow_outer, card_rad + 4.0 * s, (0.0, 0.0, 0.0, 0.20));
+            let shadow_inner = RECT {
                 left: card.left,
-                top: card.top + (6.0 * s).round() as i32,
+                top: card.top + (3.0 * s).round() as i32,
                 right: card.right,
-                bottom: card.bottom + (10.0 * s).round() as i32,
+                bottom: card.bottom + (7.0 * s).round() as i32,
             };
-            surface.fill_rrect(&shadow, 22.0 * s, (0.0, 0.0, 0.0, 0.36));
-            surface.fill_rrect(card, 22.0 * s, rgb(0x1E2534, 0.86));
-            let border_c = if of.outside_drag {
-                rgb(0x60A5FA, 0.85)
+            surface.fill_rrect(&shadow_inner, card_rad, (0.0, 0.0, 0.0, 0.16));
+            if let Some(blur) = &backdrop_blur {
+                composite_rrect_backdrop_blur(&mut surface, card, card_rad, blur);
+            }
+            // 按壁纸明暗自适应叠加轻透烟熏玻璃雾面与纵向光泽渐变，兼顾通透感与文字可读性
+            if light_bg {
+                surface.fill_rrect(card, card_rad, (0.08, 0.10, 0.16, 0.36));
+                surface.fill_rrect_vgrad(card, card_rad, (1.0, 1.0, 1.0, 0.10), (0.90, 0.94, 1.0, 0.03));
             } else {
-                (1.0, 1.0, 1.0, 0.28)
+                surface.fill_rrect(card, card_rad, (0.08, 0.10, 0.16, 0.28));
+                surface.fill_rrect_vgrad(card, card_rad, (1.0, 1.0, 1.0, 0.14), (0.88, 0.93, 1.0, 0.05));
+            }
+            let border_c = if of.outside_drag {
+                rgb(0x60A5FA, 0.88)
+            } else {
+                (1.0, 1.0, 1.0, 0.34)
             };
-            surface.stroke_rrect(card, 22.0 * s, (1.2 * s).max(1.0), border_c);
+            surface.stroke_rrect(card, card_rad, (1.2 * s).max(1.0), border_c);
+            let inner_hl = RECT {
+                left: card.left + 1,
+                top: card.top + 1,
+                right: card.right - 1,
+                bottom: card.bottom - 1,
+            };
+            surface.stroke_rrect(&inner_hl, (card_rad - 1.0).max(1.0), 1.0, (1.0, 1.0, 1.0, 0.12));
 
             // 文件夹标题（支持悬停胶囊与点击重命名）
             let title_hov = of.hover == Some(FolderHit::Title);
@@ -1821,6 +1848,152 @@ impl Drop for Renderer {
         self.bg_half.release();
         self.text_shadow.release();
         self.fonts.destroy();
+    }
+}
+
+/// 局部磨砂玻璃的降采样模糊缓冲及采样窗口元数据。
+struct BackdropBlur {
+    sx0: i32,
+    sy0: i32,
+    sw: usize,
+    sh: usize,
+    bw: usize,
+    bh: usize,
+    buf: Vec<u8>,
+}
+
+/// 截取卡片下方底层画面并做 2× 降采样与三轮盒式模糊，生成实时磨砂底图。
+fn sample_rrect_backdrop_blur(surface: &Surface, card: &RECT, scale: f32) -> Option<BackdropBlur> {
+    if surface.ptr.is_null() || surface.w < 4 || surface.h < 4 || card.right <= card.left || card.bottom <= card.top {
+        return None;
+    }
+    let pad = (16.0 * scale).round().clamp(8.0, 32.0) as i32;
+    let sx0 = (card.left - pad).clamp(0, surface.w as i32);
+    let sy0 = (card.top - pad).clamp(0, surface.h as i32);
+    let sx1 = (card.right + pad).clamp(0, surface.w as i32);
+    let sy1 = (card.bottom + pad).clamp(0, surface.h as i32);
+    let sw = (sx1 - sx0).max(0) as usize;
+    let sh = (sy1 - sy0).max(0) as usize;
+    if sw < 4 || sh < 4 {
+        return None;
+    }
+    let bw = (sw / 2).max(4);
+    let bh = (sh / 2).max(4);
+    let src = unsafe { std::slice::from_raw_parts(surface.ptr, surface.w * surface.h) };
+    let mut buf = vec![0u8; bw * bh * 4];
+    // 按 2×2 区域均值降采样，消除缩小时的高频闪烁锯齿
+    for by in 0..bh {
+        let y0 = (sy0 as usize + by * 2).min(surface.h - 1);
+        let y1 = (sy0 as usize + by * 2 + 1).min(surface.h - 1);
+        for bx in 0..bw {
+            let x0 = (sx0 as usize + bx * 2).min(surface.w - 1);
+            let x1 = (sx0 as usize + bx * 2 + 1).min(surface.w - 1);
+            let p00 = src[y0 * surface.w + x0];
+            let p10 = src[y0 * surface.w + x1];
+            let p01 = src[y1 * surface.w + x0];
+            let p11 = src[y1 * surface.w + x1];
+            let b = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
+            let g = (((p00 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) + ((p01 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
+            let r = (((p00 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) + ((p01 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
+            let idx = (by * bw + bx) * 4;
+            buf[idx] = b as u8;
+            buf[idx + 1] = g as u8;
+            buf[idx + 2] = r as u8;
+            buf[idx + 3] = 255;
+        }
+    }
+    let blur_r = (11.0 * scale).round().clamp(4.0, 22.0) as usize;
+    crate::launchpad::wallpaper::box_blur_3pass(&mut buf, bw, bh, blur_r);
+    Some(BackdropBlur {
+        sx0,
+        sy0,
+        sw,
+        sh,
+        bw,
+        bh,
+        buf,
+    })
+}
+
+/// 将局部模糊底图通过双线性插值与圆角 SDF 抗锯齿覆盖率合成回卡片区域。
+fn composite_rrect_backdrop_blur(surface: &mut Surface, card: &RECT, radius: f32, blur: &BackdropBlur) {
+    if surface.ptr.is_null() || card.right <= card.left || card.bottom <= card.top {
+        return;
+    }
+    let mut x0 = card.left.clamp(0, surface.w as i32);
+    let mut y0 = card.top.clamp(0, surface.h as i32);
+    let mut x1 = card.right.clamp(0, surface.w as i32);
+    let mut y1 = card.bottom.clamp(0, surface.h as i32);
+    if let Some(c) = surface.clip {
+        x0 = x0.max(c.left);
+        y0 = y0.max(c.top);
+        x1 = x1.min(c.right);
+        y1 = y1.min(c.bottom);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (l, t, rr, b) = (card.left as f32, card.top as f32, card.right as f32, card.bottom as f32);
+    let max_r = ((rr - l).min(b - t) * 0.5).max(0.0);
+    let rad = radius.min(max_r);
+    let scale_x = blur.bw as f32 / blur.sw as f32;
+    let scale_y = blur.bh as f32 / blur.sh as f32;
+    let dst = unsafe { std::slice::from_raw_parts_mut(surface.ptr, surface.w * surface.h) };
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let fy = (((y - blur.sy0) as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (blur.bh - 1) as f32);
+        let iy0 = fy.floor() as usize;
+        let iy1 = (iy0 + 1).min(blur.bh - 1);
+        let ty = fy - iy0 as f32;
+        let wy0 = 1.0 - ty;
+        let wy1 = ty;
+        let row_off = y as usize * surface.w;
+
+        for x in x0..x1 {
+            let d = Surface::sd_rrect(x as f32 + 0.5, py, l, t, rr, b, rad);
+            if d >= 0.5 {
+                continue;
+            }
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let fx = (((x - blur.sx0) as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (blur.bw - 1) as f32);
+            let ix0 = fx.floor() as usize;
+            let ix1 = (ix0 + 1).min(blur.bw - 1);
+            let tx = fx - ix0 as f32;
+            let wx0 = 1.0 - tx;
+            let wx1 = tx;
+
+            let i00 = (iy0 * blur.bw + ix0) * 4;
+            let i10 = (iy0 * blur.bw + ix1) * 4;
+            let i01 = (iy1 * blur.bw + ix0) * 4;
+            let i11 = (iy1 * blur.bw + ix1) * 4;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let bb = blur.buf[i00] as f32 * w00 + blur.buf[i10] as f32 * w10 + blur.buf[i01] as f32 * w01 + blur.buf[i11] as f32 * w11;
+            let bg = blur.buf[i00 + 1] as f32 * w00 + blur.buf[i10 + 1] as f32 * w10 + blur.buf[i01 + 1] as f32 * w01 + blur.buf[i11 + 1] as f32 * w11;
+            let br = blur.buf[i00 + 2] as f32 * w00 + blur.buf[i10 + 2] as f32 * w10 + blur.buf[i01 + 2] as f32 * w01 + blur.buf[i11 + 2] as f32 * w11;
+
+            let slot = &mut dst[row_off + x as usize];
+            if cov >= 0.999 {
+                let b_u = (bb.round() as u32).min(255);
+                let g_u = (bg.round() as u32).min(255);
+                let r_u = (br.round() as u32).min(255);
+                *slot = 0xFF00_0000 | (r_u << 16) | (g_u << 8) | b_u;
+            } else {
+                let cur = *slot;
+                let db = (cur & 0xFF) as f32;
+                let dg = ((cur >> 8) & 0xFF) as f32;
+                let dr = ((cur >> 16) & 0xFF) as f32;
+                let inv = 1.0 - cov;
+                let b_u = ((bb * cov + db * inv).round() as u32).min(255);
+                let g_u = ((bg * cov + dg * inv).round() as u32).min(255);
+                let r_u = ((br * cov + dr * inv).round() as u32).min(255);
+                *slot = 0xFF00_0000 | (r_u << 16) | (g_u << 8) | b_u;
+            }
+        }
     }
 }
 
@@ -2104,5 +2277,87 @@ mod tests {
             "light search bg should gently smoke below bright wallpaper: bg={light_luma}, wp={}",
             renderer.wallpaper.mean_luma
         );
+    }
+
+    #[test]
+    fn open_folder_frosted_backdrop_renders_safely_across_themes() {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let layout = compute_layout(840, 600, 1.0, 56, 5, 3);
+        let folder_layout = compute_folder_layout(layout.w, layout.h, 1.0, 56, 3);
+        let mut renderer = Renderer::new().unwrap();
+        let items = ["AppA", "AppB", "AppC"].map(|name| ViewItem {
+            name: name.into(),
+            valid: true,
+            ..Default::default()
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                layout.w,
+                layout.h,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let frame = Frame {
+            items: &[],
+            neighbor_items: &[],
+            neighbor_offset: 0,
+            slide_x: 0.0,
+            hover: None,
+            pressed_cell: None,
+            selected: None,
+            page: 0,
+            pages: 1,
+            query_empty: true,
+            status: "",
+            empty_text: "",
+            hover_btn: None,
+            pressed_btn: None,
+            tooltip: None,
+            context_menu: None,
+            use_wallpaper: false,
+            icon_roundness: 0,
+            hidden_app_id: None,
+            drop_folder_id: None,
+            open_folder: Some(OpenFolderFrame {
+                title: "IDE",
+                items: &items,
+                page: 0,
+                pages: 1,
+                hover: None,
+                pressed: None,
+                selected: None,
+                hidden_app_id: None,
+                outside_drag: false,
+                layout: &folder_layout,
+            }),
+            drag_ghost: None,
+        };
+        for dark in [false, true] {
+            renderer.dark_theme = dark;
+            assert!(renderer.paint(hwnd, &frame, &layout));
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            }
+            let sf = renderer.target.surface().unwrap();
+            let cx = ((folder_layout.card.left + folder_layout.card.right) / 2) as usize;
+            let cy = ((folder_layout.card.top + folder_layout.card.bottom) / 2) as usize;
+            let slice = unsafe { std::slice::from_raw_parts(sf.ptr, sf.w * sf.h) };
+            let px = slice[cy * sf.w + cx];
+            assert_eq!(px >> 24, 255);
+        }
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 }

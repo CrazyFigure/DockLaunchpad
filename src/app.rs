@@ -4090,9 +4090,11 @@ impl App {
         self.close_context_menu_immediate();
         self.close_panel_immediate();
         // 新建与复用窗口共用跳转逻辑，直接进入图标管理时也能读取最新扫描结果。
+        let mut reused = false;
         let mut settings = match self.settings.take().filter(|s| s.is_open()) {
             Some(mut s) => {
                 s.activate();
+                reused = true;
                 s
             }
             None => match crate::settings::Settings::open(self) {
@@ -4105,6 +4107,9 @@ impl App {
         };
         if let Some(p) = page {
             settings.show_page(p, self);
+        } else if reused {
+            // 复用已打开且当前处于图标管理页的设置窗口时，立即同步最新扫描与手动添加条目
+            settings.refresh_launchpad_if_active(self);
         }
         self.settings = Some(settings);
     }

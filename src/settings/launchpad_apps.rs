@@ -109,6 +109,7 @@ pub struct AppsLayout {
 
 pub struct LpAppsState {
     pub search_edit: HWND,
+    pub edit_font: HFONT,
     pub edit_brush: HBRUSH,
     pub edit_bg_cr: windows::Win32::Foundation::COLORREF,
     pub edit_text_cr: windows::Win32::Foundation::COLORREF,
@@ -127,6 +128,7 @@ impl Default for LpAppsState {
     fn default() -> Self {
         Self {
             search_edit: HWND::default(),
+            edit_font: HFONT::default(),
             edit_brush: HBRUSH::default(),
             edit_bg_cr: windows::Win32::Foundation::COLORREF(0x00F8FAFC),
             edit_text_cr: windows::Win32::Foundation::COLORREF(0x00111827),
@@ -147,8 +149,12 @@ impl LpAppsState {
     pub fn ensure_search_edit(&mut self, owner: HWND, hinst: HINSTANCE, font: HFONT, pal: &Palette, dark: bool) {
         self.sync_edit_colors(pal, dark);
         if !self.search_edit.is_invalid() {
-            unsafe {
-                set_control_font(self.search_edit, font);
+            // 仅在字体句柄实际变化时下发 WM_SETFONT，避免每次重绘触发子控件冗余刷新闪烁
+            if self.edit_font != font {
+                unsafe {
+                    set_control_font(self.search_edit, font);
+                }
+                self.edit_font = font;
             }
             return;
         }
@@ -170,6 +176,7 @@ impl LpAppsState {
             .unwrap_or_default();
             if !edit.is_invalid() {
                 set_control_font(edit, font);
+                self.edit_font = font;
                 let cue = wide("搜索应用名称或分类");
                 let _ = SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
                 let _ = SetWindowSubclass(edit, Some(search_edit_proc), 1, owner.0 as usize);
@@ -246,6 +253,7 @@ impl LpAppsState {
                 let _ = DestroyWindow(self.search_edit);
                 self.search_edit = HWND::default();
             }
+            self.edit_font = HFONT::default();
             if !self.edit_brush.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
                 self.edit_brush = HBRUSH::default();
@@ -410,8 +418,9 @@ impl LpAppsState {
 
     /// 聚合扫描结果与手动添加应用为 5 大顶层分类与右侧展开树。
     pub fn rebuild_groups(&mut self, app: &App) {
+        // 启动台实例存在时以其内存中的实时配置为准，避免异步同步消息尚未落盘前读取旧列表
         let (scan_entries, cfg) = match &app.launchpad {
-            Some(lp) => (lp.scan.entries.as_slice(), &app.config.launchpad),
+            Some(lp) => (lp.scan.entries.as_slice(), &lp.settings),
             None => (&[][..], &app.config.launchpad),
         };
         let mut by_id: HashMap<String, FolderGroup> = HashMap::new();
@@ -838,6 +847,10 @@ impl LpAppsState {
     }
 
     pub fn click(&mut self, app: &mut App, l: &AppsLayout, hit: AppsHit) {
+        // 变更前先与启动台实时设置对齐，防止未消费同步消息时覆盖最新手动添加记录
+        if let Some(lp) = &app.launchpad {
+            app.config.launchpad = lp.settings.clone();
+        }
         let mut changed = false;
         match hit {
             AppsHit::SearchClear => self.clear_search(),
@@ -858,9 +871,11 @@ impl LpAppsState {
             }
             AppsHit::CatRow(ci) => {
                 if ci < self.categories.len() {
+                    // 切换分类时同步刷新最新分组与手动应用列表，确保新添加项立即显示
                     self.selected_cat = ci;
                     self.app_scroll = 0;
-                    self.rebuild_tree();
+                    self.rebuild_groups(app);
+                    self.request_visible_icons(app, l);
                 }
             }
             AppsHit::CatCheck(ci) => {
@@ -1066,7 +1081,8 @@ impl LpAppsState {
             true,
             false,
         );
-        let lp_cfg = &app.config.launchpad;
+        // 与分组构建保持一致，优先读取启动台实时配置，避免同步前勾选状态错位
+        let lp_cfg = app.launchpad.as_ref().map(|lp| &lp.settings).unwrap_or(&app.config.launchpad);
         for vi in 0..l.cat_vis {
             let ci = self.cat_scroll + vi;
             let Some(cat) = self.categories.get(ci) else { break };

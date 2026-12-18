@@ -152,7 +152,7 @@ unsafe fn decode_and_scale_inner(path: &Path, max_dim: u32) -> Option<(u32, u32,
 }
 
 /// 三轮分离式盒式模糊（滑动窗口 O(W×H)，三次叠加近似高斯模糊）。
-fn box_blur_3pass(px: &mut [u8], w: usize, h: usize, radius: usize) {
+pub(crate) fn box_blur_3pass(px: &mut [u8], w: usize, h: usize, radius: usize) {
     if w < 4 || h < 4 || radius == 0 {
         return;
     }

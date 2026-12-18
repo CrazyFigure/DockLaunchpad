@@ -156,13 +156,12 @@ pub(crate) fn render_buffer(bar: &mut TopBar, _cfg: &TopbarCfg, appearance: &App
                 }
             }
             Hit::Ime => {
-                // macOS 紧凑输入法微边框胶囊（居中贴合文字宽度）
-                let cx = (r.left + r.right) / 2;
-                let half_w = (12.0 * s).round() as i32;
+                // macOS 紧凑输入法微边框胶囊（使用统一槽位宽度，确保中/英/ZH 宽度完全一致）
+                let pad = (2.0 * s).round().max(1.0) as i32;
                 let badge = RECT {
-                    left: (cx - half_w).max(r.left + 2),
+                    left: r.left + pad,
                     top: (5.5 * s).round() as i32,
-                    right: (cx + half_w).min(r.right - 2),
+                    right: r.right - pad,
                     bottom: h - (5.5 * s).round() as i32,
                 };
                 sf.stroke_rrect(&badge, 4.0 * s, 1.0, (text.0, text.1, text.2, 0.42));

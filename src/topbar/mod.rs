@@ -671,7 +671,11 @@ impl TopBar {
         }
         if cfg.has_status("ime") && !self.status.ime.is_empty() {
             let ime = self.status.ime.clone();
-            let w = self.measure(self.font, &ime).0 + (8.0 * s).round() as i32;
+            // 统一中/英/ZH 等输入法短标签的基准占位宽度，避免切换输入法时顶部栏图标左右跳动
+            let base_w = self.measure(self.font, "ZH").0
+                .max(self.measure(self.font, "中").0)
+                .max(self.measure(self.font, &ime).0);
+            let w = (base_w + (10.0 * s).round() as i32).max((28.0 * s).round() as i32);
             push_right(&mut rx, w, Hit::Ime, &mut hits);
         }
         // 固定到顶部栏的托盘图标
@@ -1500,5 +1504,26 @@ mod tests {
         }
         let got = RECEIVED.lock().unwrap().clone();
         assert_eq!(got, vec![WM_NCMOUSELEAVE, WM_MOUSELEAVE]);
+    }
+
+    #[test]
+    fn ime_badge_width_consistent_across_zh_en_and_tag() {
+        let mon = crate::win32::primary_monitor().unwrap();
+        let cfg = TopbarCfg::default();
+        let appearance = Appearance::default();
+        let mut bar = TopBar::new(std::ptr::null_mut(), mon, &cfg, &appearance)
+            .expect("TopBar test window should create");
+
+        let mut widths = Vec::new();
+        for label in ["中", "英", "ZH"] {
+            bar.status.ime = label.into();
+            bar.layout(&cfg);
+            let r = bar.rect_of(&Hit::Ime).expect("Hit::Ime should exist");
+            widths.push((label, r.right - r.left));
+        }
+        bar.destroy();
+        assert_eq!(widths[0].1, widths[1].1, "中与英宽度应一致: {widths:?}");
+        assert_eq!(widths[0].1, widths[2].1, "中与ZH宽度应一致: {widths:?}");
+        assert!(widths[0].1 >= 28);
     }
 }

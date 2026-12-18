@@ -249,6 +249,23 @@ struct IconDrag {
     outside_folder: bool,
     edge_dir: i32,
     edge_since: Option<Instant>,
+    edge_flipped_once: bool,
+}
+
+/// 推进一帧临界阻尼滑页弹簧；返回 true 表示已收敛到位。
+fn step_slide_spring(slide_x: &mut f32, slide_vx: &mut f32, dt: f32, fast: bool, scale: f32) -> bool {
+    // 快速跨页采用高刚度（ω = 34 rad/s）使拖拽翻页利落到位，普通翻页保持柔和（ω = 17 rad/s）
+    let omega = if fast { 34.0f32 } else { 17.0f32 };
+    let steps = ((dt / 0.002).ceil() as usize).clamp(1, 25);
+    let h = dt / steps as f32;
+    for _ in 0..steps {
+        let a = -(omega * omega) * *slide_x - (2.0 * omega) * *slide_vx;
+        *slide_vx += a * h;
+        *slide_x += *slide_vx * h;
+    }
+    let pos_eps = if fast { 1.2 * scale } else { 0.6 };
+    let vel_eps = if fast { 40.0 * scale } else { 15.0 * scale };
+    slide_x.abs() < pos_eps && slide_vx.abs() < vel_eps
 }
 
 fn inside_rect(r: &RECT, x: i32, y: i32) -> bool {
@@ -824,6 +841,7 @@ pub struct Launchpad {
     slide_x: f32,
     slide_vx: f32,
     slide_anim: bool,
+    slide_fast: bool,
     slide_last_time: Instant,
     slide_neighbor: Option<(usize, i32)>,
     // 100ms Tooltip 状态
@@ -926,6 +944,7 @@ impl Launchpad {
             slide_x: 0.0,
             slide_vx: 0.0,
             slide_anim: false,
+            slide_fast: false,
             slide_last_time: Instant::now(),
             slide_neighbor: None,
             tip_pending: None,
@@ -1080,6 +1099,7 @@ impl Launchpad {
         self.slide_x = 0.0;
         self.slide_vx = 0.0;
         self.slide_anim = false;
+        self.slide_fast = false;
         self.slide_neighbor = None;
         self.sync_hi_res_timer();
         self.clamp_page();
@@ -1924,6 +1944,7 @@ impl Launchpad {
             self.slide_x = 0.0;
             self.slide_vx = 0.0;
             self.slide_anim = false;
+            self.slide_fast = false;
             self.slide_neighbor = None;
             self.context_menu = None;
             self.menu_app_target = None;
@@ -2092,6 +2113,7 @@ impl Launchpad {
         self.slide_x = 0.0;
         self.slide_vx = 0.0;
         self.slide_anim = false;
+        self.slide_fast = false;
         self.slide_neighbor = None;
         self.drag_base_x = 0.0;
         self.drag_samples.clear();
@@ -2557,7 +2579,21 @@ impl Launchpad {
         self.goto_page(p);
     }
 
+    /// 拖拽图标跨页时触发的快速翻页。
+    fn change_page_fast(&mut self, delta: i32) {
+        if self.pages() <= 1 {
+            return;
+        }
+        let p = (self.page as i32 + delta).clamp(0, self.pages() as i32 - 1) as usize;
+        self.goto_page_with_speed(p, true);
+    }
+
     fn goto_page(&mut self, target: usize) {
+        self.goto_page_with_speed(target, false);
+    }
+
+    /// 切换到目标页并启动滑页动画；`fast` 为 true 时采用高刚度快速弹簧用于跨页拖拽。
+    fn goto_page_with_speed(&mut self, target: usize, fast: bool) {
         let max_p = self.pages().saturating_sub(1);
         let target = target.min(max_p);
         if target == self.page {
@@ -2576,7 +2612,9 @@ impl Launchpad {
             self.slide_neighbor = Some((old, span));
             self.slide_x = -(span as f32);
         }
-        self.slide_vx = 0.0;
+        self.slide_fast = fast;
+        // 快速跨页给予同向推进初速度，消除普通翻页起步拖沓感
+        self.slide_vx = if fast { -self.slide_x * 6.0 } else { 0.0 };
         self.request_page_icons();
         self.start_slide_anim();
         self.invalidate_grid();
@@ -3230,19 +3268,11 @@ impl Launchpad {
                             let now = Instant::now();
                             let dt = (now - self.slide_last_time).as_secs_f32().clamp(0.001, 0.05);
                             self.slide_last_time = now;
-                            // 临界阻尼弹簧（ω = 17 rad/s）：零过冲并平滑衔接鼠标脱手初速度
-                            let omega = 17.0f32;
-                            let steps = ((dt / 0.002).ceil() as usize).clamp(1, 25);
-                            let h = dt / steps as f32;
-                            for _ in 0..steps {
-                                let a = -(omega * omega) * self.slide_x - (2.0 * omega) * self.slide_vx;
-                                self.slide_vx += a * h;
-                                self.slide_x += self.slide_vx * h;
-                            }
-                            if self.slide_x.abs() < 0.6 && self.slide_vx.abs() < 15.0 * self.scale {
+                            if step_slide_spring(&mut self.slide_x, &mut self.slide_vx, dt, self.slide_fast, self.scale) {
                                 self.slide_x = 0.0;
                                 self.slide_vx = 0.0;
                                 self.slide_anim = false;
+                                self.slide_fast = false;
                                 self.slide_neighbor = None;
                                 unsafe {
                                     let _ = KillTimer(self.hwnd, TIMER_SLIDE);
@@ -3252,6 +3282,8 @@ impl Launchpad {
                         } else {
                             self.slide_x = 0.0;
                             self.slide_vx = 0.0;
+                            self.slide_anim = false;
+                            self.slide_fast = false;
                             self.slide_neighbor = None;
                             unsafe {
                                 let _ = KillTimer(self.hwnd, TIMER_SLIDE);
@@ -3274,10 +3306,12 @@ impl Launchpad {
                     }
                     TIMER_DRAG_EDGE => {
                         let flip_dir = self.icon_drag.as_ref().and_then(|d| {
+                            // 首次触发等待 260ms 防止擦边误翻，连续跨多页放宽到 360ms 留出落位反应时间
+                            let wait_ms = if d.edge_flipped_once { 360 } else { 260 };
                             if d.moved
                                 && d.from_folder.is_none()
                                 && d.edge_dir != 0
-                                && d.edge_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
+                                && d.edge_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(wait_ms))
                             {
                                 Some(d.edge_dir)
                             } else {
@@ -3285,9 +3319,22 @@ impl Launchpad {
                             }
                         });
                         if let Some(dir) = flip_dir {
-                            self.change_page(dir);
+                            self.change_page_fast(dir);
+                            let at_boundary = (dir < 0 && self.page == 0) || (dir > 0 && self.page + 1 >= self.pages());
                             if let Some(d) = self.icon_drag.as_mut() {
-                                d.edge_since = Some(Instant::now());
+                                if at_boundary {
+                                    d.edge_dir = 0;
+                                    d.edge_since = None;
+                                    d.edge_flipped_once = false;
+                                } else {
+                                    d.edge_flipped_once = true;
+                                    d.edge_since = Some(Instant::now());
+                                }
+                            }
+                            if at_boundary {
+                                unsafe {
+                                    let _ = KillTimer(self.hwnd, TIMER_DRAG_EDGE);
+                                }
                             }
                             if let Some(d) = self.icon_drag.as_ref() {
                                 let next_target = self.find_drop_folder_on_page(d.cur_x, d.cur_y);
@@ -3295,7 +3342,6 @@ impl Launchpad {
                                     dm.target_folder_id = next_target;
                                 }
                             }
-                            self.invalidate();
                         } else if self.icon_drag.as_ref().is_none_or(|d| d.edge_dir == 0) {
                             unsafe {
                                 let _ = KillTimer(self.hwnd, TIMER_DRAG_EDGE);
@@ -3416,6 +3462,7 @@ impl Launchpad {
                 }
                 if self.icon_drag.is_some() {
                     let thresh = (6.0 * self.scale).round() as i32;
+                    let prev_y = self.icon_drag.as_ref().map(|d| d.cur_y).unwrap_or(pt.y);
                     let mut became_moved = false;
                     let mut from_folder = false;
                     if let Some(drag) = self.icon_drag.as_mut() {
@@ -3469,19 +3516,27 @@ impl Launchpad {
                                         start_edge_timer = true;
                                     } else {
                                         drag.edge_since = None;
+                                        drag.edge_flipped_once = false;
                                         stop_edge_timer = true;
                                     }
                                 }
                             }
                             unsafe {
                                 if start_edge_timer {
-                                    let _ = SetTimer(self.hwnd, TIMER_DRAG_EDGE, 120, None);
+                                    // 高频 32ms 检测边缘悬停，使跨页触发时机精确跟手
+                                    let _ = SetTimer(self.hwnd, TIMER_DRAG_EDGE, 32, None);
                                 } else if stop_edge_timer {
                                     let _ = KillTimer(self.hwnd, TIMER_DRAG_EDGE);
                                 }
                             }
                         }
-                        self.invalidate();
+                        // 在网格区内拖移图标时仅刷新网格区，避免顶部搜索框每帧重复绘制
+                        let top_guard = self.layout.grid_area.top + (48.0 * self.scale) as i32;
+                        if !from_folder && pt.y > top_guard && prev_y > top_guard {
+                            self.invalidate_grid();
+                        } else {
+                            self.invalidate();
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -3506,6 +3561,7 @@ impl Launchpad {
                         self.hover = None;
                         self.hover_btn = None;
                         self.slide_anim = false;
+                        self.slide_fast = false;
                         self.slide_vx = 0.0;
                         self.cancel_tooltip();
                         unsafe {
@@ -3624,6 +3680,7 @@ impl Launchpad {
                                     outside_folder: false,
                                     edge_dir: 0,
                                     edge_since: None,
+                                    edge_flipped_once: false,
                                 });
                                 unsafe {
                                     let _ = SetCapture(self.hwnd);
@@ -3666,6 +3723,7 @@ impl Launchpad {
                 if let Some(v) = start_app_drag {
                     if self.slide_anim {
                         self.slide_anim = false;
+                        self.slide_fast = false;
                         self.slide_vx = 0.0;
                         unsafe {
                             let _ = KillTimer(self.hwnd, TIMER_SLIDE);
@@ -3686,6 +3744,7 @@ impl Launchpad {
                         outside_folder: false,
                         edge_dir: 0,
                         edge_since: None,
+                        edge_flipped_once: false,
                     });
                     unsafe {
                         let _ = SetCapture(self.hwnd);
@@ -3694,6 +3753,7 @@ impl Launchpad {
                     // 若在滑页动画途中按下鼠标，立即接管当前偏移量实现零中断抓停
                     if self.slide_anim {
                         self.slide_anim = false;
+                        self.slide_fast = false;
                         self.slide_vx = 0.0;
                         unsafe {
                             let _ = KillTimer(self.hwnd, TIMER_SLIDE);
@@ -4560,6 +4620,29 @@ mod tests {
         assert_eq!(
             compute_drag_vx_at(&mut tiny_dt, base + Duration::from_millis(1)),
             0.0
+        );
+    }
+
+    #[test]
+    fn drag_fast_slide_spring_settles_much_faster_than_normal() {
+        let simulate = |fast: bool| -> u32 {
+            let mut x = 1200.0f32;
+            let mut vx = if fast { -x * 6.0 } else { 0.0 };
+            let mut ms = 0u32;
+            while ms < 1000 {
+                ms += 8;
+                if step_slide_spring(&mut x, &mut vx, 0.008, fast, 1.0) {
+                    return ms;
+                }
+            }
+            ms
+        };
+        let fast_ms = simulate(true);
+        let normal_ms = simulate(false);
+        assert!(fast_ms <= 300, "fast drag flip should settle quickly, got {fast_ms}ms");
+        assert!(
+            fast_ms * 2 <= normal_ms + 40,
+            "fast={fast_ms}ms should be significantly faster than normal={normal_ms}ms"
         );
     }
 }

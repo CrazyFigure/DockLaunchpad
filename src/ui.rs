@@ -790,8 +790,9 @@ impl Surface {
         }
     }
 
+    /// 计算点到圆角矩形边界的有符号距离（负值在内部，正值在外部）。
     #[inline]
-    fn sd_rrect(px: f32, py: f32, left: f32, top: f32, right: f32, bottom: f32, r: f32) -> f32 {
+    pub(crate) fn sd_rrect(px: f32, py: f32, left: f32, top: f32, right: f32, bottom: f32, r: f32) -> f32 {
         let cx = (left + right) * 0.5;
         let cy = (top + bottom) * 0.5;
         let hw = ((right - left) * 0.5 - r).max(0.0);

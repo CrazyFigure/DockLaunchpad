@@ -507,11 +507,12 @@ impl Settings {
             let dark = app.config.appearance.is_dark();
             let raw = Box::into_raw(dlg);
             // 作为独立顶层应用窗口创建（无所有者、带系统菜单与最小化/最大化能力），确保正常参与前景/Alt+Tab/Dock 追踪
+            // 附加 WS_CLIPCHILDREN 防止主窗口 BitBlt 覆盖原生搜索 EDIT 控件引发闪烁
             let hwnd = match CreateWindowExW(
                 WS_EX_APPWINDOW,
                 wide_static(CLASS_SETTINGS),
                 w!("DockLaunchpad 设置"),
-                WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+                WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
                 x,
                 y,
                 cw,
@@ -579,6 +580,17 @@ impl Settings {
             (*self.dlg).lp_apps.rebuild_groups(app);
         }
         self.invalidate();
+    }
+
+    /// 复用设置窗口且当前正停留在图标管理页时，立即刷新分组与手动应用列表。
+    pub fn refresh_launchpad_if_active(&mut self, app: &App) {
+        if !self.is_open() {
+            return;
+        }
+        let active = unsafe { (*self.dlg).page == Page::IconManager };
+        if active {
+            self.refresh_launchpad(app);
+        }
     }
 
     pub fn invalidate(&self) {
