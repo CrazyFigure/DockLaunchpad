@@ -32,6 +32,9 @@ pub const CLASS_PREVIEW: &str = "DockLaunchpadDockPreview";
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+// 布局与拖动间隙容差共用同一逻辑像素值。
+const CARD_GAP: i32 = 8;
+
 #[derive(Clone)]
 struct CardItem {
     hwnd: isize,
@@ -61,7 +64,7 @@ struct PreviewGrid {
 fn compute_preview_grid(win_count: usize, mon: MonitorInfo) -> PreviewGrid {
     let d = mon.dpi;
     let pad = dp(10, d);
-    let gap = dp(8, d);
+    let gap = dp(CARD_GAP, d);
     let min_card_w = dp(136, d);
     let max_card_w = dp(208, d);
     let card_h = dp(148, d);
@@ -404,14 +407,32 @@ impl WindowPreview {
         }
     }
 
+    /// 拖动只改变显示顺序，命中检测与松手提交始终使用原始网格。
+    fn pending_move(&self) -> Option<(usize, usize)> {
+        let (from, to) = (self.pressed_card?, self.hover_card?);
+        (self.dragging && from != to).then_some((from, to))
+    }
+
+    /// 等价于先移除源窗口再插入目标位置。标题和 DWM 画面共用此映射，跨行也按同一顺序让位。
+    fn source_at(slot: usize, pending: Option<(usize, usize)>) -> usize {
+        match pending {
+            Some((from, to)) if slot == to => from,
+            Some((from, to)) if from <= slot && slot < to => slot + 1,
+            Some((from, to)) if to < slot && slot <= from => slot - 1,
+            _ => slot,
+        }
+    }
+
     fn sync_thumbnails(&self) {
-        for c in &self.cards {
-            if c.thumb_handle == 0 {
+        let pending = self.pending_move();
+        for (slot, c) in self.cards.iter().enumerate() {
+            let handle = self.cards[Self::source_at(slot, pending)].thumb_handle;
+            if handle == 0 {
                 continue;
             }
             let avail_w = (c.thumb_rect.right - c.thumb_rect.left).max(1);
             let avail_h = (c.thumb_rect.bottom - c.thumb_rect.top).max(1);
-            let dest = if let Ok(src_sz) = unsafe { DwmQueryThumbnailSourceSize(c.thumb_handle) } {
+            let dest = if let Ok(src_sz) = unsafe { DwmQueryThumbnailSourceSize(handle) } {
                 if src_sz.cx > 0 && src_sz.cy > 0 {
                     let k = (avail_w as f32 / src_sz.cx as f32).min(avail_h as f32 / src_sz.cy as f32);
                     let dw = (src_sz.cx as f32 * k).round().max(1.0) as i32;
@@ -438,7 +459,7 @@ impl WindowPreview {
                 ..Default::default()
             };
             unsafe {
-                let _ = DwmUpdateThumbnailProperties(c.thumb_handle, &props);
+                let _ = DwmUpdateThumbnailProperties(handle, &props);
             }
         }
     }
@@ -481,10 +502,15 @@ impl WindowPreview {
 
     /// 收起、刷新或丢失捕获时取消旧按下态，防止松手误操作新位置的窗口。
     fn cancel_press(&mut self) {
+        let restore = self.pending_move().is_some();
         self.pressed_card = None;
         self.pressed_close = None;
         self.press_origin = None;
         self.dragging = false;
+        // 捕获丢失时不会收到抬起消息，也要还原实时画面。
+        if restore {
+            self.sync_thumbnails();
+        }
         unsafe {
             if !self.hwnd.is_invalid() && GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
@@ -493,6 +519,7 @@ impl WindowPreview {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        let previous = self.pending_move();
         let was_dragging = self.dragging;
         if let Some((px, py)) = self.press_origin {
             // 阈值随屏幕 DPI 缩放，轻微抖动仍视为点击。
@@ -512,10 +539,21 @@ impl WindowPreview {
         }
         if self.dragging {
             hcl = None;
+            // 穿过卡片间隙时保持上一次预览，避免瞬间跳回原序。拖出网格则取消预览。
+            if hc.is_none() {
+                let gap = dp(CARD_GAP, self.dpi);
+                hc = self.hover_card.filter(|&i| {
+                    let r = self.cards[i].card_rect;
+                    x >= r.left - gap && x < r.right + gap && y >= r.top - gap && y < r.bottom + gap
+                });
+            }
         }
         if hc != self.hover_card || hcl != self.hover_close || was_dragging != self.dragging {
             self.hover_card = hc;
             self.hover_close = hcl;
+            if self.pending_move() != previous {
+                self.sync_thumbnails();
+            }
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
@@ -523,9 +561,13 @@ impl WindowPreview {
     }
 
     pub fn on_mouse_leave(&mut self) {
+        let restore = self.pending_move().is_some();
         self.mouse_in = false;
         self.hover_card = None;
         self.hover_close = None;
+        if restore {
+            self.sync_thumbnails();
+        }
         // 捕获中允许拖出后再返回，跨越卡片间隙时保持源卡片不变。
         if unsafe { GetCapture() } != self.hwnd {
             self.cancel_press();
@@ -571,17 +613,13 @@ impl WindowPreview {
             self.on_mouse_move(x, y);
         }
         let dragging = self.dragging;
+        let pending = self.pending_move();
         self.cancel_press();
         if dragging {
             // 拖放只改变顺序，即使落在关闭按钮上也不会关窗。
             unsafe { let _ = InvalidateRect(self.hwnd, None, false); }
-            if let Some(from) = pressed_card {
-                for (to, c) in self.cards.iter().enumerate() {
-                    let r = c.card_rect;
-                    if from != to && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
-                        return PreviewClick::Move(self.cards[from].hwnd, c.hwnd);
-                    }
-                }
+            if let Some((from, to)) = pending {
+                return PreviewClick::Move(self.cards[from].hwnd, self.cards[to].hwnd);
             }
             return PreviewClick::None;
         }
@@ -616,6 +654,7 @@ impl WindowPreview {
             return;
         }
         let Some(dc) = self.target.mem_dc else { return };
+        let pending = self.pending_move();
         let Some(mut sf) = self.target.surface() else { return };
         let s = self.dpi as f32 / 96.0;
         let bg = if self.dark { rgb(0x202227, 1.0) } else { rgb(0xF3F5F9, 1.0) };
@@ -631,7 +670,9 @@ impl WindowPreview {
 
         for (i, c) in self.cards.iter().enumerate() {
             let hov = self.hover_card == Some(i);
-            let prs = self.pressed_card == Some(i);
+            let source = Self::source_at(i, pending);
+            let window = &self.cards[source];
+            let prs = self.pressed_card == Some(source);
             let card_bg = if prs {
                 card_press
             } else if hov {
@@ -640,14 +681,9 @@ impl WindowPreview {
                 card
             };
             sf.fill_rrect(&c.card_rect, 9.0 * s, card_bg);
-            sf.stroke_rrect(&c.card_rect, 9.0 * s, if hov || prs { 1.4 } else { 1.0 }, if hov || prs { acc } else { bd });
-
-            // 目标左右边缘标明插入位置，多行网格按从左到右、从上到下排序。
-            if self.dragging && hov && !prs {
-                let r = c.card_rect;
-                let edge = if self.pressed_card.is_some_and(|from| from < i) { r.right } else { r.left };
-                sf.thick_line(edge as f32, (r.top + 6) as f32, edge as f32, (r.bottom - 6) as f32, 3.0 * s, acc);
-            }
+            // 加粗被拖窗口的主题色边框，标明松手后的实际位置。
+            let width = if self.dragging && prs { 3.0 * s } else if hov || prs { 1.4 } else { 1.0 };
+            sf.stroke_rrect(&c.card_rect, 9.0 * s, width, if hov || prs { acc } else { bd });
 
             let trc = RECT {
                 left: c.card_rect.left + dp(8, self.dpi),
@@ -655,7 +691,7 @@ impl WindowPreview {
                 right: c.close_rect.left - dp(4, self.dpi),
                 bottom: c.card_rect.top + dp(27, self.dpi),
             };
-            draw_text(dc, &c.title, self.font, &trc, fg, TextAlign::Left, true, false);
+            draw_text(dc, &window.title, self.font, &trc, fg, TextAlign::Left, true, false);
 
             // 关闭按钮
             let cl_hov = self.hover_close == Some(i);
@@ -673,14 +709,14 @@ impl WindowPreview {
             sf.thick_line(cx - a, cy + a, cx + a, cy - a, 1.4 * s, xcol);
 
             // 无缩略图回退：绘制应用高清图标与标题
-            if c.thumb_handle == 0 {
+            if window.thumb_handle == 0 {
                 let icx = (c.thumb_rect.left + c.thumb_rect.right) as f32 * 0.5;
                 let icy = (c.thumb_rect.top + c.thumb_rect.bottom) as f32 * 0.5 - 8.0 * s;
                 if let Some(px) = icons.pixels(&self.exe_key, DOCK_ICON_SRC_SIZE) {
                     // 深色预览卡片回退图标同样开启自适应可见性保护
                     sf.draw_icon_adaptive(&px, icx, icy, 36.0 * s, self.dark, false, 0.0);
                 }
-                let hint = if c.minimized { "已最小化 · 点击恢复" } else { "点击切换到窗口" };
+                let hint = if window.minimized { "已最小化 · 点击恢复" } else { "点击切换到窗口" };
                 let hrc = RECT {
                     left: c.thumb_rect.left,
                     top: (icy + 22.0 * s) as i32,
@@ -781,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn drag_preview_matches_insertion_in_both_directions() {
+        // 覆盖首尾、原位及多行网格的全部起止位置。
+        for from in 0..20 {
+            for to in 0..20 {
+                let mut expected: Vec<_> = (0..20).collect();
+                let moved = expected.remove(from);
+                expected.insert(to, moved);
+                for (slot, source) in expected.into_iter().enumerate() {
+                    assert_eq!(WindowPreview::source_at(slot, Some((from, to))), source);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn window_preview_tracks_click_mode_promotion_and_card_hit_testing() {
         let mon = test_monitor(1920, 1080, 96);
         let app_cfg = Appearance::default();
@@ -848,12 +899,22 @@ mod tests {
         // 3. 拖到另一张卡片的关闭按钮只排序，返回原位、捕获丢失均不激活。
         preview.on_lbutton_down(x0, y0);
         preview.on_mouse_move(cl1.left + 1, cl1.top + 1);
+        assert_eq!(preview.pending_move(), Some((0, 1)));
+        assert!(preview.matches_windows(&wins));
+        preview.paint(&IconCache::new(1));
+        assert!(preview.target.mem_dc.is_some());
+        preview.on_mouse_move(c0.right + 1, y0);
+        assert_eq!(preview.pending_move(), Some((0, 1)));
+        preview.on_mouse_move(-10, y0);
+        assert_eq!(preview.pending_move(), None);
         assert!(matches!(preview.on_lbutton_up(cl1.left + 1, cl1.top + 1), PreviewClick::Move(1001, 1002)));
         preview.on_lbutton_down(x0, y0);
         preview.on_mouse_move(x0 + 20, y0);
         assert!(matches!(preview.on_lbutton_up(x0, y0), PreviewClick::None));
         preview.on_lbutton_down(x0, y0);
+        preview.on_mouse_move(cl1.left + 1, cl1.top + 1);
         preview.cancel_press();
+        assert_eq!(preview.pending_move(), None);
         assert!(matches!(preview.on_lbutton_up(x0, y0), PreviewClick::None));
         preview.on_lbutton_down(x0, y0);
         preview.on_mouse_move(x0 + 1, y0);
