@@ -325,7 +325,10 @@ pub fn parse_uia_ime_mode(name: &str) -> UiaImeMode {
     if lower.contains("中文模式") || lower.contains("chinese mode") || has_line(&["中", "中模式"]) {
         return UiaImeMode::Chinese;
     }
-    if lower.contains("英文模式") || lower.contains("english mode") || has_line(&["英", "英模式"]) {
+    // 微软拼音在部分系统上使用“英语模式”，与其他输入法的“英文模式”含义一致。
+    if lower.contains("英文模式") || lower.contains("英语模式")
+        || lower.contains("english mode") || has_line(&["英", "英模式"])
+    {
         return UiaImeMode::English;
     }
     let has_zh = lower.contains("中文");
@@ -477,7 +480,37 @@ fn read_element_text(uia: &IUIAutomation, el: &IUIAutomationElement) -> Option<S
     }
 }
 
+/// 隐藏任务栏后 Shell_TrayWnd 的 UIA 树可能为空，直接从承载托盘的 XAML 子窗口读取。
 fn rebind_tray_ime_elements(uia: &IUIAutomation, tray: HWND, cache: &mut CachedUiaHandles) {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let bridge = unsafe {
+        FindWindowExW(tray, None, windows::core::w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
+    };
+    if let Ok(content) = bridge {
+        bind_ime_elements_from_window(uia, content, cache);
+    }
+    // 兼容没有 XAML 子窗口或只暴露了部分按钮的系统。
+    if cache.switcher.is_none() || cache.ime_btn.is_none() {
+        bind_ime_elements_from_window(uia, tray, cache);
+    }
+}
+
+/// 两个按钮都可能叫“任务栏输入指示”，先识别模式，避免把“中文模式”当作输入法名称。
+fn is_mode_button(auto_id: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    auto_id.contains("InputMethodEditor")
+        || name.contains("输入法模式")
+        || name.contains("中文模式")
+        || name.contains("英文模式")
+        || name.contains("英语模式")
+        || name.contains("已禁用输入法")
+        || lower.contains("ime is disabled")
+        || lower.contains("chinese mode")
+        || lower.contains("english mode")
+}
+
+/// 优先使用稳定的 AutomationId，再兼容共用 SystemTrayIcon 标识的任务栏。
+fn bind_ime_elements_from_window(uia: &IUIAutomation, tray: HWND, cache: &mut CachedUiaHandles) {
     unsafe {
         let Ok(root) = uia.ElementFromHandle(tray) else {
             return;
@@ -518,22 +551,16 @@ fn rebind_tray_ime_elements(uia: &IUIAutomation, tray: HWND, cache: &mut CachedU
                 let Ok(el) = buttons.GetElement(i) else { continue };
                 let auto_id = el.CurrentAutomationId().ok().map(|b| b.to_string()).unwrap_or_default();
                 let name = el.CurrentName().ok().map(|b| b.to_string()).unwrap_or_default();
-                if cache.switcher.is_none()
+                if is_mode_button(&auto_id, &name) {
+                    if cache.ime_btn.is_none() {
+                        cache.ime_btn = Some(el);
+                    }
+                } else if cache.switcher.is_none()
                     && (auto_id.contains("InputSwitch")
                         || name.contains("输入指示")
                         || name.contains("Input indicator"))
                 {
                     cache.switcher = Some(el);
-                    continue;
-                }
-                if cache.ime_btn.is_none()
-                    && (auto_id.contains("InputMethodEditor")
-                        || name.contains("输入法模式")
-                        || name.contains("中文模式")
-                        || name.contains("英文模式")
-                        || name.contains("已禁用输入法"))
-                {
-                    cache.ime_btn = Some(el);
                 }
             }
         }
@@ -1073,7 +1100,7 @@ pub fn is_non_text_window(hwnd: HWND) -> bool {
     )
 }
 
-/// 结合 WM_IME_CONTROL、任务栏 UIA 模式与最近操作缓存仲裁真实的中英文模式。
+/// 结合本线程 IMM、任务栏 UIA 模式与最近操作缓存仲裁真实的中英文模式。
 pub fn resolve_native_mode(inp: NativeProbeInput) -> Option<bool> {
     if let Some(manual) = inp.manual_native {
         if !inp.uia_newer_than_manual {
@@ -1108,16 +1135,9 @@ pub fn resolve_native_mode(inp: NativeProbeInput) -> Option<bool> {
     }
 }
 
-fn read_imm_open_and_conv(focus: HWND, tid: u32, top: HWND) -> (Option<usize>, Option<usize>) {
-    let ime_wnd = default_ime_wnd(focus, top);
-    if !ime_wnd.is_invalid() {
-        let open = send_ime_control(ime_wnd, IMC_GETOPENSTATUS, 0);
-        let conv = send_ime_control(ime_wnd, IMC_GETCONVERSIONMODE, 0);
-        if open.is_some() || conv.is_some() {
-            return (open, conv);
-        }
-    }
-    // 仅同线程回退到 ImmGetContext（如本进程自测窗口）
+/// 自动刷新只读本线程输入上下文。跨线程发送 WM_IME_CONTROL 会让正在组词的
+/// 前台应用同步处理顶栏轮询，外部窗口改用任务栏指示器和最近一次有效状态。
+fn read_imm_open_and_conv(focus: HWND, tid: u32) -> (Option<usize>, Option<usize>) {
     unsafe {
         if tid == GetCurrentThreadId() && !focus.0.is_null() {
             let ctx = ImmGetContext(focus);
@@ -1134,9 +1154,9 @@ fn read_imm_open_and_conv(focus: HWND, tid: u32, top: HWND) -> (Option<usize>, O
 }
 
 fn query_native_with_uia(fg: HWND, uia: &UiaImeSnapshot) -> Option<bool> {
-    let (focus, tid, top) = resolve_ime_target(fg);
+    let (focus, tid, _) = resolve_ime_target(fg);
     let non_text = is_non_text_window(fg);
-    let (imm_open, imm_conv) = read_imm_open_and_conv(focus, tid, top);
+    let (imm_open, imm_conv) = read_imm_open_and_conv(focus, tid);
     let imm_eval = eval_ime_native(imm_open, imm_conv);
 
     let fg_key = fg.0 as isize;
@@ -1225,7 +1245,7 @@ fn query_native_with_uia(fg: HWND, uia: &UiaImeSnapshot) -> Option<bool> {
     res
 }
 
-/// 跨进程查询目标窗口当前是否处于中文原生模式（`None` 表示目标拒绝或无有效输入上下文）。
+/// 测试中查询目标窗口的中英文模式，无法确定时返回空值。
 #[cfg(test)]
 pub fn query_ime_native(fg: HWND) -> Option<bool> {
     let uia = get_uia_snapshot(100, false);
@@ -2213,6 +2233,45 @@ pub fn activate_ime_profile(fg: HWND, item: &ImeLayoutItem) {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+
+    #[test]
+    fn shared_tray_icon_names_distinguish_pinyin_mode_from_profile() {
+        // Win11 的模式和档案按钮可能共用 AutomationId，且排列顺序不固定。
+        let id = "SystemTrayIcon";
+        assert!(!is_mode_button(id, "任务栏输入指示 简体中文(中国大陆)\n微软拼音"));
+        for (name, mode) in [
+            ("任务栏输入指示 中文模式", UiaImeMode::Chinese),
+            ("任务栏输入指示 英语模式", UiaImeMode::English),
+            ("任务栏输入指示 英文模式", UiaImeMode::English),
+            ("Input indicator English mode", UiaImeMode::English),
+        ] {
+            assert!(is_mode_button(id, name));
+            assert_eq!(parse_uia_ime_mode(name), mode);
+        }
+    }
+
+    #[test]
+    fn passive_probe_skips_other_threads_ime() {
+        // 使用真实 EDIT，让采样线程和输入线程分离，禁止轮询取回外部 IMM 状态。
+        unsafe {
+            let edit = CreateWindowExW(
+                Default::default(), windows::core::w!("EDIT"), windows::core::w!(""),
+                WS_OVERLAPPEDWINDOW, 0, 0, 160, 80, None, None, crate::win32::hinstance(), None,
+            ).expect("create EDIT");
+            let tid = GetCurrentThreadId();
+            let handle = edit.0 as isize;
+            let probe = thread::spawn(move || read_imm_open_and_conv(HWND(handle as *mut _), tid));
+            // 持续处理同步消息，避免旧实现因发送超时同样返回空值而误通过。
+            use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+            while !probe.is_finished() {
+                let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let result = probe.join();
+            let _ = DestroyWindow(edit);
+            assert_eq!(result.unwrap(), (None, None));
+        }
+    }
 
     #[test]
     fn eval_ime_native_handles_open_status_and_conversion_bits() {
