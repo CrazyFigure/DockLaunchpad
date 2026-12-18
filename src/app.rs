@@ -654,7 +654,7 @@ struct TrayContext {
     owner: HWND,
     /// 发起右键菜单的图标键，用于仅屏蔽该图标自身的悬浮提示
     key: String,
-    /// 是否由收纳浮层发起（菜单关闭后需联动收起收纳浮层）
+    /// 是否由收纳浮层发起，菜单关闭时只解除来源图标的提示抑制
     is_popover: bool,
     /// 已捕获到的原生或自定义右键菜单窗口句柄
     menu: Option<HWND>,
@@ -675,12 +675,6 @@ struct TrayTipGate {
 impl TrayTipGate {
     fn has_active_menu(&self) -> bool {
         self.context.is_some()
-    }
-
-    fn is_popover_owner(&self, hwnd: HWND) -> bool {
-        self.context
-            .as_ref()
-            .is_some_and(|ctx| ctx.is_popover && ctx.owner == hwnd)
     }
 
     /// 仅抑制当前右键菜单所属的 `(宿主窗口, 图标键)`，移动到其他图标时照常显示预览。
@@ -757,6 +751,8 @@ struct OverlayHookState {
     generation: usize,
     overlay_rects: Vec<RECT>,
     topbar_toggle_rects: Vec<RECT>,
+    /// 收纳格展开时，固定图标右键仍属于同一轮托盘操作，左键保持原有外部点击行为。
+    tray_icon_rects: Vec<RECT>,
     dock_rects: Vec<RECT>,
     popover_rect: Option<RECT>,
     context_menu_open: bool,
@@ -848,6 +844,9 @@ fn eval_mouse_ll(state: &OverlayHookState, msg: u32, pt: POINT, wheel_delta: i16
     }
     if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
         if state.tray_menu_active {
+            return MouseHookDecision::PassThrough;
+        }
+        if msg == WM_RBUTTONDOWN && state.tray_icon_rects.iter().any(|&r| crate::win32::rect_contains(r, pt.x, pt.y)) {
             return MouseHookDecision::PassThrough;
         }
         if state.overlay_rects.iter().any(|&r| crate::win32::rect_contains(r, pt.x, pt.y)) {
@@ -5870,6 +5869,10 @@ impl App {
             let _ = KillTimer(self.hwnd, TIMER_TRAY_CONTEXT);
         }
         if let Some(ctx) = prev {
+            // 菜单宿主可能改变前台，重新记录背景窗口，避免后续刷新误判为用户切换应用。
+            if self.topbars.iter().any(|b| b.popover.as_ref().is_some_and(|p| p.is_open())) {
+                self.overlay_fg = Some(self.live_external_foreground().0 as isize);
+            }
             if ctx.is_popover {
                 if let Some(index) = self.popover_owner(ctx.owner) {
                     if let Some(p) = self.topbars[index].popover.as_mut() {
@@ -6116,10 +6119,10 @@ impl App {
         } else {
             self.taskbar.end_tray_peek();
             self.finish_click_trace();
-            if is_popover {
-                self.close_popover();
-            } else if right {
+            if right {
                 self.clear_tray_context();
+            } else if is_popover {
+                self.close_popover();
             }
         }
     }
@@ -6365,10 +6368,11 @@ impl App {
             // 普通窗口才回退到窗口菜单。
             TrayOutcome::Window(item) => {
                 self.invoke_window_shelf_item(&item, right, screen);
-                if is_popover {
-                    self.close_popover();
-                } else if right {
+                // 窗口系统菜单同步返回，与异步托盘菜单采用相同的收尾规则。
+                if right {
                     self.clear_tray_context();
+                } else if is_popover {
+                    self.close_popover();
                 }
                 self.finish_click_trace();
                 return;
@@ -6737,8 +6741,7 @@ impl App {
                         None
                     };
                     if right {
-                        // 右键托盘图标前先立即收起既有的收纳浮层、自绘菜单与状态面板，防止上下文错乱
-                        self.close_popover_immediate();
+                        // 固定区和收纳格之间连续右键只切换菜单，保留收纳格及其滚动位置。
                         self.close_context_menu_immediate();
                         self.close_panel_immediate();
                     }
@@ -6848,20 +6851,26 @@ impl App {
             }
         }
         let mut topbar_toggle_rects = Vec::new();
+        let mut tray_icon_rects = Vec::new();
         for bar in &self.topbars {
             if !bar.visible || bar.hidden_by_fullscreen {
                 continue;
             }
             let Some(wr) = crate::win32::window_rect(bar.hwnd) else { continue };
             for (r, hit) in &bar.hits {
-                if is_topbar_overlay_toggle_hit(hit) {
-                    topbar_toggle_rects.push(RECT {
-                        left: wr.left + r.left,
-                        top: wr.top + r.top,
-                        right: wr.left + r.right,
-                        bottom: wr.top + r.bottom,
-                    });
-                }
+                let rects = if is_topbar_overlay_toggle_hit(hit) {
+                    &mut topbar_toggle_rects
+                } else if popover_rect.is_some() && matches!(hit, Hit::TrayIcon(_)) {
+                    &mut tray_icon_rects
+                } else {
+                    continue;
+                };
+                rects.push(RECT {
+                    left: wr.left + r.left,
+                    top: wr.top + r.top,
+                    right: wr.left + r.right,
+                    bottom: wr.top + r.bottom,
+                });
             }
         }
         let next_state = OverlayHookState {
@@ -6869,6 +6878,7 @@ impl App {
             generation: self.overlay_generation,
             overlay_rects,
             topbar_toggle_rects,
+            tray_icon_rects,
             dock_rects,
             popover_rect,
             context_menu_open: self.context_menu.is_open(),
@@ -7395,7 +7405,7 @@ impl App {
         self.sync_overlay_hooks();
     }
 
-    /// Explorer 或应用菜单接管焦点时收纳格仍然可见，菜单自行关闭后再收起。
+    /// Explorer 或应用菜单临时接管焦点时保留收纳格。
     pub fn popover_deactivated(&mut self, hwnd: HWND, next: HWND) {
         let next = if next.0.is_null() { unsafe { GetForegroundWindow() } } else { next };
         if matches!(self.tray_work, Some(TrayWork::Refresh { reading_overflow: true, .. }))
@@ -7404,7 +7414,7 @@ impl App {
         {
             return;
         }
-        if !self.tray_gate.is_popover_owner(hwnd) {
+        if !self.tray_gate.has_active_menu() && self.popover_owner(hwnd).is_some() {
             self.close_popover();
         }
     }
@@ -7413,11 +7423,8 @@ impl App {
         let Some(ctx) = self.tray_gate.context.as_ref() else { return };
         let Some(menu) = ctx.menu else { return };
         if !taskbar::is_visible(menu) {
-            if ctx.is_popover {
-                self.close_popover();
-            } else {
-                self.clear_tray_context();
-            }
+            // 原生菜单可能在移入子菜单或右键另一个图标时先销毁旧窗口。
+            self.clear_tray_context();
             return;
         }
         if let (Some(anchor), Some(until)) = (ctx.anchor, ctx.settle_until) {
@@ -8185,7 +8192,7 @@ pub(crate) mod tests {
             anchor: None,
             settle_until: None,
         });
-        assert!(!gate.is_popover_owner(pop_hwnd));
+        assert!(!gate.context.as_ref().unwrap().is_popover);
         let (t_a, _, _, hk_a) = App::resolve_tray_tip_target(&topbars, &gate, bar_hwnd, ax, ay);
         assert!(t_a.is_none());
         assert_eq!(hk_a.as_deref(), Some("k_a"));
@@ -8217,7 +8224,7 @@ pub(crate) mod tests {
             anchor: None,
             settle_until: None,
         });
-        assert!(gate.is_popover_owner(pop_hwnd));
+        assert!(gate.context.as_ref().unwrap().is_popover);
         let (t_pa, from_pop, _, _) = App::resolve_tray_tip_target(&topbars, &gate, pop_hwnd, pax, pay);
         assert!(from_pop);
         assert!(t_pa.is_none());
@@ -8265,6 +8272,7 @@ pub(crate) mod tests {
             generation: 7,
             overlay_rects: vec![card],
             topbar_toggle_rects: vec![toggle],
+            tray_icon_rects: vec![RECT { left: 1740, top: 0, right: 1780, bottom: 30 }],
             dock_rects: vec![dock_cap],
             popover_rect: Some(card),
             context_menu_open: false,
@@ -8281,6 +8289,11 @@ pub(crate) mod tests {
         assert_eq!(eval_mouse_ll(&st, WM_RBUTTONDOWN, POINT { x: 700, y: 1030 }, 0), MouseHookDecision::DismissOverlay);
         assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, POINT { x: 1700, y: 31 }, 0), MouseHookDecision::DismissOverlay);
         assert_eq!(eval_mouse_ll(&st, WM_RBUTTONDOWN, POINT { x: 400, y: 500 }, 0), MouseHookDecision::DismissOverlay);
+
+        // 在固定区与收纳格之间换图标时只豁免右键。
+        let pinned = POINT { x: 1760, y: 15 };
+        assert_eq!(eval_mouse_ll(&st, WM_RBUTTONDOWN, pinned, 0), MouseHookDecision::PassThrough);
+        assert_eq!(eval_mouse_ll(&st, WM_LBUTTONDOWN, pinned, 0), MouseHookDecision::DismissOverlay);
 
         // 收纳浮层悬停滚轮直接转发并消费，外部滚轮透传
         assert_eq!(eval_mouse_ll(&st, WM_MOUSEWHEEL, POINT { x: 1700, y: 100 }, -120), MouseHookDecision::ConsumePopoverWheel(-120));
@@ -8306,6 +8319,7 @@ pub(crate) mod tests {
             generation: 3,
             overlay_rects: vec![RECT { left: 10, top: 34, right: 200, bottom: 200 }],
             topbar_toggle_rects: Vec::new(),
+            tray_icon_rects: Vec::new(),
             dock_rects: Vec::new(),
             popover_rect: Some(RECT { left: 10, top: 34, right: 200, bottom: 200 }),
             context_menu_open: false,
@@ -8767,6 +8781,31 @@ pub(crate) mod tests {
         }
         let mut guard = Cleanup(app);
         check(&mut guard.0);
+    }
+
+    /// 模拟旧菜单销毁、下一图标接管以及用户主动收起，校验同一个收纳窗口保持展开。
+    #[test]
+    fn switching_tray_menus_preserves_open_popover_until_dismissed() {
+        with_test_dock(|app| {
+            let mut bar = TopBar::new(std::ptr::null_mut(), app.docks[0].monitor, &app.config.topbar, &app.config.appearance).unwrap();
+            let mut popover = Popover::new(std::ptr::null_mut(), bar.dpi).unwrap();
+            popover.visible = true;
+            let owner = popover.hwnd;
+            bar.popover = Some(popover);
+            app.topbars.push(bar);
+            for source in [owner, app.topbars[0].hwnd, owner] {
+                app.set_tray_context(source, "test".into(), source == owner);
+                app.popover_deactivated(owner, HWND::default());
+                // 隐藏的测试宿主模拟已消失的菜单。
+                app.tray_gate.context.as_mut().unwrap().menu = Some(app.hwnd);
+                app.track_tray_context();
+                assert!(!app.tray_gate.has_active_menu());
+                assert!(app.topbars[0].popover.as_ref().unwrap().is_open());
+            }
+            app.on_overlay_key(app.overlay_generation, VK_ESCAPE.0 as u32);
+            assert!(!app.topbars[0].popover.as_ref().unwrap().is_open());
+            app.topbars.pop().unwrap().destroy();
+        });
     }
 
     /// 展开区与固定区均可能撞上首次采样。旧采样迟到时不能收回新点击的任务栏。

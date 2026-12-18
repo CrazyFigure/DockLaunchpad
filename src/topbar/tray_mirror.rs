@@ -2535,10 +2535,17 @@ fn invoke(
                 wait_until_cancel(cancel, || display.borrowed_hidden());
             }
         }
-        let opened = MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated)
-            .open_at(
+        let placement = || MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated);
+        let show = || element.as_ref().is_some_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() });
+        let key = &button.item.key;
+        let learned = cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+            .filter(|(pid, _, _)| !mouse_first && pids.contains(pid));
+        let input = tray_popup::last_input_tick();
+        let seeded = learned.and_then(|(_, dpi, height)| placement().open_upward(dpi, height, show));
+        let calibrated = seeded.is_some();
+        let mut opened = seeded.unwrap_or_else(|| placement().open_at(
                 mouse_first,
-                || element.as_ref().is_some_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() }),
+                show,
                 || {
                     // 旧版控件隐藏后可能失效，仅在 UIA 明确失败时恢复原生按钮并重新校验落点。
                     if let Some(display) = borrowed.filter(|_| !stopped()) {
@@ -2553,7 +2560,32 @@ fn invoke(
                     }
                     if stopped() { (false, None) } else { click_button(button, TrayMouseAction::Right, cancel) }
                 },
-            );
+            ));
+        // 仅当应用把分层菜单截在屏幕上沿，且用户没有继续操作时，用同一 UIA 控件校准一次。
+        // 后续直接采用实测高度，不重放鼠标按键，也不为未捕获到的菜单补发请求。
+        if let Some((pid, dpi, height)) = opened.clipped_upward_menu(anchor, cursor, &pids) {
+            if !calibrated && !stopped() && input.is_some_and(|tick| cancel.can_retry_click(tick)) {
+                if let Some(corrected) = placement().open_upward(dpi, height, show) {
+                    if corrected.window.is_some() {
+                        opened = corrected;
+                    }
+                }
+            }
+            if opened.upward_position_matches(anchor, pid) {
+                cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (pid, dpi, height));
+            }
+        }
+        if let Some((pid, _, _)) = learned.filter(|_| calibrated) {
+            if !opened.upward_position_matches(anchor, pid) {
+                cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+            }
+        }
+        if opened.dispatched && opened.window.is_none() {
+            drop(reveal);
+            if let Some(tick) = input {
+                opened.follow_late_menu(cancel, tick, deadline + Duration::from_millis(750));
+            }
+        }
         if let Some(window) = opened.window {
             cache.remember_menu_input(&button.item.key, opened.used_mouse);
             return (snapshot, Some(window.0 as isize), None);
@@ -2731,6 +2763,8 @@ pub struct TrayIconCache {
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     mouse_menus: Mutex<HashSet<String>>,
+    /// 仅复用同一图标、同一进程及同一缩放下验证过的菜单高度。
+    upward_menus: Mutex<HashMap<String, (u32, u32, i32)>>,
     registrations: Mutex<Option<(u32, u64, Option<Instant>, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
     legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
@@ -2768,6 +2802,7 @@ impl Default for TrayIconCache {
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
             bytes: std::sync::atomic::AtomicUsize::new(0),
             mouse_menus: Default::default(),
+            upward_menus: Default::default(),
             registrations: Default::default(),
             legacy_owners: Default::default(),
             attention: Default::default(),

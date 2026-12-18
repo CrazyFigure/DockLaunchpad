@@ -1350,12 +1350,6 @@ pub(super) fn same_app_bundle(a: &str, b: &str) -> bool {
         && matches!(l_str.as_bytes().get(s_str.len()), Some(b'\\') | Some(b'/'))
 }
 
-/// 部分不激活的分层菜单自行按指针定位，每次悬停重绘都会回到原位。
-/// 已在点击图标处弹出的菜单保留应用坐标，避免用户移入后菜单项在指针下跳动。
-fn keep_native_popup_position(ex_style: WINDOW_EX_STYLE, rect: RECT, anchor: RECT) -> bool {
-    ex_style.contains(WS_EX_NOACTIVATE | WS_EX_LAYERED) && rects_intersect(rect, anchor)
-}
-
 /// 将指定已捕获菜单窗口与顶部栏锚点对齐，返回当前窗口矩形与本次是否实际调整了位置。
 fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
     if hwnd.0.is_null() || unsafe { !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() } {
@@ -1368,10 +1362,7 @@ fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
     {
         return None;
     }
-    let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32);
-    if keep_native_popup_position(ex_style, rect, anchor) {
-        return Some((rect, false));
-    }
+    // 分层菜单贴着屏幕边缘时也会覆盖图标，不能用相交判断定位成功。
     let monitor = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
     let monitor = monitor_info(monitor)?;
     let gap = crate::win32::dp(4, monitor.dpi);
@@ -1382,7 +1373,8 @@ fn align_menu_to_anchor(hwnd: HWND, anchor: RECT) -> Option<(RECT, bool)> {
         rect.bottom - rect.top,
         gap,
     );
-    if rect.left == point.x && rect.top == point.y {
+    // 以光标为基准重绘的分层菜单允许水平居中或带透明边距，避免移入时左右跳动。
+    if rect.top == point.y && (rect.left == point.x || (layered_popup(hwnd) && overlaps_icon_x(rect, anchor))) {
         return Some((rect, false));
     }
     let ok = unsafe {
@@ -1428,6 +1420,23 @@ pub(crate) fn dismiss_tray_menu(hwnd: HWND) {
     }
 }
 
+fn layered_popup(hwnd: HWND) -> bool {
+    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32)
+        .contains(WS_EX_NOACTIVATE | WS_EX_LAYERED)
+}
+
+fn overlaps_icon_x(rect: RECT, anchor: RECT) -> bool {
+    rect.left < anchor.right && rect.right > anchor.left
+}
+
+/// 只处理被屏幕上沿截断、覆盖点击点且下方有充足空间的向上菜单。
+fn upward_target(anchor: RECT, cursor: POINT, work: RECT, height: i32, gap: i32) -> Option<POINT> {
+    let bottom = anchor.bottom + gap + height;
+    (height > 0 && crate::win32::rect_contains(anchor, cursor.x, cursor.y)
+        && bottom < work.bottom && anchor.bottom >= work.top)
+        .then_some(POINT { x: cursor.x, y: bottom })
+}
+
 pub(super) struct MenuPlacement {
     old_windows: Vec<HWND>,
     owner_pids: HashSet<u32>,
@@ -1438,6 +1447,7 @@ pub(super) struct MenuPlacement {
     cursor: Option<POINT>,
     target_elevated: bool,
     placed: bool,
+    initial_rect: Option<RECT>,
     observed: Option<HWND>,
     observed_kind: Option<PopupKind>,
     placed_at: Option<Instant>,
@@ -1446,9 +1456,54 @@ pub(super) struct MenuPlacement {
 }
 
 pub(super) struct OpenedMenu {
+    /// 常规等待超时后保留派发前快照，供收回 Explorer 后识别迟到的菜单。
+    pending: Option<MenuPlacement>,
     pub dispatched: bool,
     pub window: Option<HWND>,
+    initial_rect: Option<RECT>,
     pub used_mouse: bool,
+}
+
+impl OpenedMenu {
+    /// 部分原生菜单会先查询设备，超过快速捕获时限。释放遮罩后仅跟踪已知进程的新菜单，
+    /// 用户继续操作立即停止，避免误捕下次右键。总时长须低于主线程的托盘工作超时。
+    pub(super) fn follow_late_menu(&mut self, cancel: &CancelSignal, input: u32, deadline: Instant) {
+        let Some(mut placement) = self.pending.take() else { return };
+        while Instant::now() < deadline && cancel.can_retry_click(input) {
+            for hwnd in popup_windows() {
+                if placement.owner_pids.contains(&window_pid(hwnd)) && placement.try_move(hwnd) {
+                    self.window = Some(hwnd);
+                    return;
+                }
+            }
+            if cancel.wait_timeout(Duration::from_millis(40)) {
+                break;
+            }
+        }
+    }
+
+    /// 使用首次观测到的原生坐标判断应用布局，不把我们移动后的窗口当作测量值。
+    pub(super) fn clipped_upward_menu(&self, anchor: RECT, cursor: Option<POINT>, owners: &[u32]) -> Option<(u32, u32, i32)> {
+        let (hwnd, rect, pt) = (self.window?, self.initial_rect?, cursor?);
+        let pid = window_pid(hwnd);
+        if self.used_mouse || !owners.contains(&pid) || !layered_popup(hwnd)
+            || !crate::taskbar::is_visible(hwnd) || !crate::win32::rect_contains(rect, pt.x, pt.y)
+        {
+            return None;
+        }
+        let mon = monitor_info(unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) })?;
+        let height = rect.bottom - rect.top;
+        upward_target(anchor, pt, mon.work, height, dp(4, mon.dpi))?;
+        (rect.top == mon.rect.top || rect.top == mon.work.top).then_some((pid, mon.dpi, height))
+    }
+
+    /// 仅缓存经原生首帧确认的实际高度，应用更换菜单或缩放后重新测量。
+    pub(super) fn upward_position_matches(&self, anchor: RECT, pid: u32) -> bool {
+        let (Some(hwnd), Some(rect)) = (self.window, self.initial_rect) else { return false };
+        let Some(mon) = monitor_of_window(hwnd) else { return false };
+        window_pid(hwnd) == pid && layered_popup(hwnd) && overlaps_icon_x(rect, anchor)
+            && rect.top == anchor.bottom + dp(4, mon.dpi)
+    }
 }
 
 thread_local! {
@@ -1525,12 +1580,37 @@ impl MenuPlacement {
             cursor,
             target_elevated,
             placed: false,
+            initial_rect: None,
             observed: None,
             observed_kind: None,
             placed_at: None,
             last_rect: None,
             last_change_at: None,
         }
+    }
+
+    /// 某些无激活分层菜单每次重绘都从光标位置向上排版。移动窗口无法改变内部布局，
+    /// 在 UIA 调用期间临时提供菜单下沿坐标，窗口出现即归还光标，不覆盖用户的主动移动。
+    pub(super) fn open_upward(self, dpi: u32, height: i32, show: impl FnOnce() -> bool) -> Option<OpenedMenu> {
+        let mon = monitor_info(unsafe { MonitorFromRect(&self.anchor, MONITOR_DEFAULTTONEAREST) })?;
+        let origin = self.cursor?;
+        let target = upward_target(self.anchor, origin, mon.work, height, dp(4, dpi))?;
+        let mut current = POINT::default();
+        if mon.dpi != dpi || any_mouse_button_down() || unsafe { GetCursorPos(&mut current).is_err() }
+            || !within_cursor_jitter(current, origin, 2)
+        {
+            return None;
+        }
+        let _guard = SyntheticCursorGuard::enter();
+        let mut moved = None;
+        let opened = self.open_at(false, || {
+            moved = move_cursor_verified(target);
+            moved.is_some_and(|pt| within_cursor_jitter(pt, target, 2)) && show()
+        }, || (false, None));
+        if let Some(pt) = moved {
+            restore_cursor_near(current, pt, 2);
+        }
+        opened.dispatched.then_some(opened)
     }
 
     /// 鼠标兜底在等待 Explorer 动画稳定后更新真实落点，供自绘菜单位置校验使用。
@@ -1621,7 +1701,9 @@ impl MenuPlacement {
         let state = PENDING_MENU.with(|slot| slot.replace(None));
         OpenedMenu {
             dispatched: first || second,
-            window: state.and_then(|state| state.observed),
+            initial_rect: state.as_ref().and_then(|state| state.initial_rect),
+            window: state.as_ref().and_then(|state| state.observed),
+            pending: state.filter(|s| s.observed.is_none() && !s.owner_pids.is_empty()),
             used_mouse: if second { !mouse_first } else { mouse_first },
         }
     }
@@ -1802,6 +1884,7 @@ impl MenuPlacement {
         if !matches || unsafe { IsHungAppWindow(hwnd).as_bool() } {
             return false;
         }
+        self.initial_rect = Some(rect);
         self.observed = Some(hwnd);
         self.observed_kind = Some(kind);
         if let Some((final_rect, _)) = align_menu_to_anchor(hwnd, self.anchor) {
@@ -1836,15 +1919,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layered_menu_at_icon_keeps_native_hover_coordinates() {
-        let anchor = RECT { left: 600, top: 0, right: 660, bottom: 60 };
-        let menu = RECT { left: 552, top: 0, right: 960, bottom: 300 };
-        let style = WS_EX_NOACTIVATE | WS_EX_LAYERED;
-        assert!(keep_native_popup_position(style, menu, anchor));
-        // 仍在原生任务栏处的菜单必须搬回顶栏，普通菜单也沿用原有定位规则。
-        assert!(!keep_native_popup_position(style, RECT { top: 700, bottom: 1000, ..menu }, anchor));
-        assert!(!keep_native_popup_position(WS_EX_LAYERED, menu, anchor));
-        assert!(!keep_native_popup_position(WS_EX_NOACTIVATE, menu, anchor));
+    fn upward_menu_uses_the_clicked_cell_on_each_monitor() {
+        for (x, y) in [(0, 0), (-1920, -540)] {
+            let anchor = RECT { left: x + 600, top: y + 214, right: x + 660, bottom: y + 274 };
+            let work = RECT { left: x, top: y + 60, right: x + 1920, bottom: y + 1080 };
+            let cursor = POINT { x: x + 625, y: y + 230 };
+            let target = upward_target(anchor, cursor, work, 328, 8).unwrap();
+            assert_eq!(target.x, cursor.x);
+            assert_eq!(target.y - 328, menu_position(anchor, work, 564, 328, 8).y);
+            // 不移动已离开来源图标的光标，也不能把临时落点送入下方显示器。
+            assert!(upward_target(anchor, POINT { x, y }, work, 328, 8).is_none());
+            assert!(upward_target(anchor, cursor, work, 900, 8).is_none());
+        }
     }
 
     #[test]
