@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "docklaunchpad"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ed25519-dalek",
  "serde",
