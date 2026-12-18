@@ -1578,24 +1578,9 @@ impl Renderer {
             surface.fill_rect(&full, (0.02, 0.04, 0.08, 0.22));
             let card = &of.layout.card;
             let card_rad = 22.0 * s;
-            // 先对底层画面采样模糊，再绘制外投影，最后合成圆角磨砂底图，避免投影渗入玻璃边缘造成发黑
-            let backdrop_blur = sample_rrect_backdrop_blur(&surface, card, s);
-            let shadow_outer = RECT {
-                left: card.left - (4.0 * s).round() as i32,
-                top: card.top + (4.0 * s).round() as i32,
-                right: card.right + (4.0 * s).round() as i32,
-                bottom: card.bottom + (14.0 * s).round() as i32,
-            };
-            surface.fill_rrect(&shadow_outer, card_rad + 4.0 * s, (0.0, 0.0, 0.0, 0.20));
-            let shadow_inner = RECT {
-                left: card.left,
-                top: card.top + (3.0 * s).round() as i32,
-                right: card.right,
-                bottom: card.bottom + (7.0 * s).round() as i32,
-            };
-            surface.fill_rrect(&shadow_inner, card_rad, (0.0, 0.0, 0.0, 0.16));
-            if let Some(blur) = &backdrop_blur {
-                composite_rrect_backdrop_blur(&mut surface, card, card_rad, blur);
+            // 对卡片下方底层画面做局部模糊并合成圆角磨砂底图，四周保持无阴影通透边缘
+            if let Some(blur) = sample_rrect_backdrop_blur(&surface, card, s) {
+                composite_rrect_backdrop_blur(&mut surface, card, card_rad, &blur);
             }
             // 按壁纸明暗自适应叠加轻透烟熏玻璃雾面与纵向光泽渐变，兼顾通透感与文字可读性
             if light_bg {
