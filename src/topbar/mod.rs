@@ -671,11 +671,11 @@ impl TopBar {
         }
         if cfg.has_status("ime") && !self.status.ime.is_empty() {
             let ime = self.status.ime.clone();
-            // 统一中/英/ZH 等输入法短标签的基准占位宽度，避免切换输入法时顶部栏图标左右跳动
+            // 统一中/英/ZH 等输入法短标签的基准内容宽度（push_right 会额外附加两侧 item_pad）
             let base_w = self.measure(self.font, "ZH").0
                 .max(self.measure(self.font, "中").0)
                 .max(self.measure(self.font, &ime).0);
-            let w = (base_w + (10.0 * s).round() as i32).max((28.0 * s).round() as i32);
+            let w = (base_w + (8.0 * s).round() as i32).max((24.0 * s).round() as i32);
             push_right(&mut rx, w, Hit::Ime, &mut hits);
         }
         // 固定到顶部栏的托盘图标
@@ -1521,9 +1521,16 @@ mod tests {
             let r = bar.rect_of(&Hit::Ime).expect("Hit::Ime should exist");
             widths.push((label, r.right - r.left));
         }
+        let scale = bar.dpi as f32 / 96.0;
+        let item_pad = (8.0 * scale).round() as i32;
+        let content_w = widths[0].1 - item_pad * 2;
         bar.destroy();
         assert_eq!(widths[0].1, widths[1].1, "中与英宽度应一致: {widths:?}");
         assert_eq!(widths[0].1, widths[2].1, "中与ZH宽度应一致: {widths:?}");
-        assert!(widths[0].1 >= 28);
+        // 胶囊内容宽度应紧凑合理（约 24dp 左右，避免把 item_pad 计入边框导致过宽）
+        assert!(
+            content_w >= (24.0 * scale).round() as i32 && content_w <= (34.0 * scale).round() as i32,
+            "unexpected ime content width={content_w}, scale={scale}"
+        );
     }
 }
