@@ -28,6 +28,8 @@ pub struct UpdateState {
     /// 下载进度，单位为万分比。
     pub progress: Option<usize>,
     pub bundle: Option<Box<UpdateBundle>>,
+    /// 两个更新入口共用一次性交接，普通退出时保持为空。
+    pub(super) pending_install: Option<std::path::PathBuf>,
     activity: Activity,
     worker: Option<Receiver<WorkerEvent>>,
     next_check: Instant,
@@ -44,12 +46,22 @@ impl UpdateState {
             failed: false,
             progress: None,
             bundle: None,
+            pending_install: None,
             activity: Activity::Idle,
             worker: None,
             next_check: now + STARTUP_DELAY,
             prompted_versions: HashSet::new(),
             pending_popup: None,
         }
+    }
+
+    /// 仅登记已验签的安装包，避免退出期间提前启动更新器或留下可被清理的临时副本。
+    pub fn queue_install(&mut self, setup: &std::path::Path) -> Result<(), String> {
+        if !setup.is_file() {
+            return Err("更新安装包不存在".into());
+        }
+        self.pending_install = Some(setup.to_owned());
+        Ok(())
     }
 
     pub fn busy(&self) -> bool {
@@ -206,8 +218,8 @@ impl App {
         let Some(bundle) = self.update.bundle.as_deref() else {
             return;
         };
-        if let Some(path) = &bundle.local_path {
-            match update::start_installation(path) {
+        if let Some(path) = bundle.local_path.clone() {
+            match self.update.queue_install(&path) {
                 Ok(()) => self.quit(),
                 Err(err) => {
                     crate::log::log(&format!("启动更新失败：{err}"));
@@ -311,6 +323,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_is_deferred_until_shutdown_and_consumed_once() {
+        let mut state = UpdateState::new(Instant::now());
+        let dir = tempfile::tempdir().unwrap();
+        let setup = dir.path().join("测试更新包.exe");
+        assert!(state.queue_install(&setup).is_err());
+        assert!(state.pending_install.is_none());
+        // 空文件无法执行，登记阶段只保留路径，关闭自动检测也不能丢失交接。
+        std::fs::write(&setup, []).unwrap();
+        state.queue_install(&setup).unwrap();
+        state.sync_enabled(false);
+        assert_eq!(state.pending_install.take(), Some(setup));
+        assert!(state.pending_install.is_none());
+    }
 
     #[test]
     fn failed_check_retries_early_and_success_restores_normal_interval() {

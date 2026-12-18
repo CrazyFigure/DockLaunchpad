@@ -93,6 +93,15 @@ fn launch(target: &Path, args: &[&str]) {
         .spawn();
 }
 
+/// 此时主窗口已销毁，启动失败需告知用户并重新打开原版设置。
+pub fn report_start_failure(err: &str) {
+    crate::log::log(&format!("启动更新协调器失败：{err}"));
+    notify("无法启动更新程序，请稍后重试。", true);
+    if let Ok(exe) = std::env::current_exe() {
+        launch(&exe, &["--settings"]);
+    }
+}
+
 /// 更新协调器主流程。返回进程退出码。
 pub fn run(parent_pid: u32, setup: &Path, target: &Path) -> i32 {
     crate::log::init(&crate::win32::data_dir(), "updater");

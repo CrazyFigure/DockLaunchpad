@@ -23,7 +23,7 @@ use crate::ui::{
     Surface, TextAlign,
 };
 use crate::update::{
-    self, spawn_check, spawn_download, start_installation, Channel, CheckResult, UpdateBundle,
+    self, spawn_check, spawn_download, Channel, CheckResult, UpdateBundle,
     WorkerEvent,
 };
 use crate::win32::*;
@@ -567,7 +567,7 @@ impl Dlg {
                             let setup = bundle.local_path.as_deref();
                             let install_res = setup
                                 .ok_or_else(|| "安装包路径无效".to_string())
-                                .and_then(start_installation);
+                                .and_then(|path| app.update.queue_install(path));
                             match install_res {
                                 Ok(()) => {
                                     *progress_permille = Some(10_000);

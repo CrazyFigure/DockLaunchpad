@@ -1432,8 +1432,16 @@ pub fn run(launch: StartupLaunch) -> i32 {
             let _ = CloseHandle(mutex);
         }
     }
-    unsafe {
-        drop(Box::from_raw(ptr));
+    // 任务栏恢复和窗口析构可能超过更新器的 30 秒等待上限。先释放全部应用资源，
+    // 再启动协调器，让它只等待剩余的进程退出与文件解锁。
+    let mut app = unsafe { Box::from_raw(ptr) };
+    let pending_install = app.update.pending_install.take();
+    drop(app);
+    if let Some(setup) = pending_install {
+        if let Err(err) = crate::update::start_installation(&setup) {
+            crate::update::apply::report_start_failure(&err);
+            return 1;
+        }
     }
     0
 }

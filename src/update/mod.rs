@@ -422,7 +422,7 @@ pub fn spawn_download(mut bundle: UpdateBundle) -> std::io::Result<Receiver<Work
     Ok(receiver)
 }
 
-/// 把自身复制到临时目录并以 `--apply-update` 启动原生更新协调器（零 PowerShell 依赖）。
+/// 主窗口清理并释放资源后，才把自身复制到临时目录并以 `--apply-update` 启动原生更新协调器（零 PowerShell 依赖）。
 pub fn start_installation(setup: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
     let dir = std::env::temp_dir().join(format!("DockLaunchpad-update-{}", std::process::id()));
