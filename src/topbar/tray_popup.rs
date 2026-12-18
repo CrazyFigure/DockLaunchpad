@@ -892,11 +892,13 @@ impl AttentionWindow {
             }) {
                 return None;
             }
-            CreateWindowExW(
+            // WS_EX_NOACTIVATE 无法阻止带 WS_VISIBLE 创建时取得本线程键盘焦点。
+            // 先隐藏创建，再显式无激活显示，避免周期性唤醒产生额外的输入法焦点事件。
+            let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW | WS_EX_NOACTIVATE,
                 name,
                 w!("DockLaunchpad"),
-                WS_VISIBLE | WS_POPUP,
+                WS_POPUP,
                 bounds.left + (bounds.right - bounds.left) / 2,
                 GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) + 1,
                 1,
@@ -906,8 +908,9 @@ impl AttentionWindow {
                 instance,
                 None,
             )
-            .ok()
-            .map(Self)
+            .ok()?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Some(Self(hwnd))
         }
     }
 
@@ -1816,6 +1819,20 @@ impl MenuPlacement {
 
 #[cfg(test)]
 mod tests {
+    /// 托盘唤醒窗口只负责闪烁任务栏按钮，不能获得键盘焦点或接管输入法。
+    #[test]
+    fn tray_wake_keeps_keyboard_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        thread::spawn(|| unsafe {
+            let before = GetFocus();
+            let wake = AttentionWindow::new(RECT::default()).expect("wake window");
+            assert!(IsWindowVisible(wake.0).as_bool());
+            assert_eq!(GetFocus(), before);
+            wake.flash(FLASHW_TRAY);
+            assert_eq!(GetFocus(), before);
+        }).join().unwrap();
+    }
+
     use super::*;
 
     #[test]

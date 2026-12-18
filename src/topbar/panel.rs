@@ -221,7 +221,8 @@ pub struct StatusPanel {
     zones: Vec<(RECT, PanelHit)>,
     // 面板数据
     ime_layouts: Vec<ImeLayoutItem>,
-    ime_native: bool,
+    // 系统没有提供中英文模式时，两个按钮都不高亮。
+    ime_native: Option<bool>,
     ime_cur_chinese: bool,
     net_data: NetworkData,
     net_token: u64,
@@ -282,7 +283,7 @@ impl Default for StatusPanel {
             drag_display: None,
             zones: Vec::new(),
             ime_layouts: Vec::new(),
-            ime_native: true,
+            ime_native: None,
             ime_cur_chinese: false,
             net_data: NetworkData::default(),
             net_token: 0,
@@ -960,8 +961,9 @@ impl StatusPanel {
                 PanelAction::None
             }
             PanelHit::ImeMode(native) => {
-                let _ = ime::set_ime_native(self.prev_fg, native);
-                self.ime_native = native;
+                if ime::set_ime_native(self.prev_fg, native) {
+                    self.ime_native = Some(native);
+                }
                 self.render();
                 PanelAction::ImeChanged { close: false }
             }
@@ -1282,7 +1284,7 @@ impl StatusPanel {
                             right: seg_r.left + (idx as i32 + 1) * half - dp(3, d),
                             bottom: seg_r.bottom - dp(3, d),
                         };
-                        let active = self.ime_native == *is_nat;
+                        let active = self.ime_native == Some(*is_nat);
                         let hit = PanelHit::ImeMode(*is_nat);
                         if active {
                             let bg_col = if self.pressed == hit && self.hover == hit {
@@ -2859,7 +2861,7 @@ mod tests {
             let _ = panel.on_lbutton_down(cx, cy);
             let act = panel.on_lbutton_up(HWND::default(), cx, cy);
             assert!(matches!(act, PanelAction::ImeChanged { close: false }));
-            assert!(!panel.ime_native);
+            assert_eq!(panel.ime_native, Some(false));
             assert_eq!(ime::query_ime_native(edit_hwnd), Some(false));
         }
 

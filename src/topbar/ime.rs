@@ -1,5 +1,7 @@
 //! 顶部栏输入法状态采集、TSF 档案枚举与中英/输入法切换支持（跨进程安全）。
 
+mod mode;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,7 +78,8 @@ pub struct ImeLayoutItem {
 #[derive(Clone, Debug, Default)]
 pub struct ImeStateSnapshot {
     pub items: Vec<ImeLayoutItem>,
-    pub native: bool,
+    /// 无法确认模式时不预选中英文按钮。
+    pub native: Option<bool>,
     pub cur_chinese: bool,
     pub active_name: String,
 }
@@ -122,6 +125,7 @@ struct UiaRawState {
 
 #[derive(Clone, Debug, Default)]
 struct UiaImeSnapshot {
+    target: Option<mode::Target>,
     raw: UiaRawState,
     mode: UiaImeMode,
     updated_at: Option<Instant>,
@@ -152,9 +156,7 @@ pub struct NativeProbeInput {
     pub imm_eval: Option<bool>,
     pub imm_recently_changed: bool,
     pub uia_mode: UiaImeMode,
-    pub uia_newer_than_manual: bool,
     pub manual_native: Option<bool>,
-    pub last_known_native: Option<bool>,
 }
 
 struct UiaWorkerInner {
@@ -177,8 +179,14 @@ static LAST_TSF_ACTIVE: Mutex<Option<ActiveTipCache>> = Mutex::new(None);
 static LAST_SEEN_ASSEMBLY: Mutex<Option<ActiveTipCache>> = Mutex::new(None);
 static LAST_UIA_SWITCHER: Mutex<Option<String>> = Mutex::new(None);
 static LAST_MANUAL_PROFILE: Mutex<Option<ManualProfileSwitch>> = Mutex::new(None);
-static LAST_KNOWN_NATIVE: Mutex<Option<bool>> = Mutex::new(None);
-static LAST_MANUAL_NATIVE: Mutex<Option<(bool, Instant, Option<Instant>)>> = Mutex::new(None);
+/// 手动切换的短暂反馈只属于本次操作的窗口和输入法。
+struct ManualMode {
+    target: mode::Target,
+    profile: Option<ActiveTipCache>,
+    native: bool,
+    at: Instant,
+}
+static LAST_MANUAL_NATIVE: Mutex<Option<ManualMode>> = Mutex::new(None);
 static LAST_IMM_STATE: Mutex<Option<ImmTrackState>> = Mutex::new(None);
 static UIA_DIRTY: AtomicBool = AtomicBool::new(false);
 static UIA_WORKER: Mutex<Option<UiaWorkerHandle>> = Mutex::new(None);
@@ -500,6 +508,7 @@ fn is_mode_button(auto_id: &str, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     auto_id.contains("InputMethodEditor")
         || name.contains("输入法模式")
+        || name.contains("单击右键查看微信输入法设置")
         || name.contains("中文模式")
         || name.contains("英文模式")
         || name.contains("英语模式")
@@ -579,11 +588,15 @@ fn read_uia_state(uia: &IUIAutomation, cache: &mut CachedUiaHandles) -> UiaImeSn
         };
     }
 
+    // 已绑定按钮被 Explorer 重建时立即重连，不受未找到按钮时的扫描退避限制。
+    let had_mode = cache.ime_btn.is_some();
+    let had_switcher = cache.switcher.is_some();
     let mut switcher_name = cache
         .switcher
         .as_ref()
         .and_then(|el| read_element_text(uia, el));
-    if switcher_name.as_deref().is_none_or(str::is_empty) {
+    // Explorer 可能复用同一个按钮对象，角色变更时按新名称重绑。
+    if switcher_name.as_deref().is_none_or(|name| name.is_empty() || is_mode_button("", name)) {
         cache.switcher = None;
         switcher_name = None;
     }
@@ -592,11 +605,16 @@ fn read_uia_state(uia: &IUIAutomation, cache: &mut CachedUiaHandles) -> UiaImeSn
         .ime_btn
         .as_ref()
         .and_then(|el| read_element_text(uia, el));
-    if ime_btn_name.as_deref().is_none_or(str::is_empty) {
+    if ime_btn_name.as_deref().is_none_or(|name| {
+        name.is_empty() || name.contains("若要切换输入法") || name.contains("To switch input methods")
+    }) {
         cache.ime_btn = None;
         ime_btn_name = None;
     }
 
+    if (had_mode && ime_btn_name.is_none()) || (had_switcher && switcher_name.is_none()) {
+        cache.last_scan_at = None;
+    }
     if (switcher_name.is_none() || ime_btn_name.is_none())
         && cache
             .last_scan_at
@@ -635,6 +653,7 @@ fn read_uia_state(uia: &IUIAutomation, cache: &mut CachedUiaHandles) -> UiaImeSn
         mode,
         updated_at: Some(Instant::now()),
         session_profile: None,
+        target: None,
     }
 }
 
@@ -706,6 +725,7 @@ fn start_uia_worker() {
                 }
             }
             let mut cached = CachedUiaHandles::default();
+            let mut sampler = mode::Sampler::default();
             let (lock, cvar) = &*worker_shared;
 
             loop {
@@ -720,17 +740,31 @@ fn start_uia_worker() {
                     st.requested_seq
                 };
 
-                let mut snap = match uia.as_ref() {
-                    Some(client) => read_uia_state(client, &mut cached),
-                    None => UiaImeSnapshot::default(),
-                };
-                snap.session_profile = read_session_profile();
+                // 切换应用恰逢采样时立即补采一次，避免发布前后属于不同窗口的混合状态。
+                // 连续切换时限制为两次，后续交给新的焦点事件或定时刷新。
+                let mut snap = UiaImeSnapshot::default();
+                for _ in 0..2 {
+                    let target = mode::Target::current();
+                    let mut sample = match uia.as_ref() {
+                        Some(client) => read_uia_state(client, &mut cached),
+                        None => UiaImeSnapshot::default(),
+                    };
+                    sample.session_profile = read_session_profile();
+                    sampler.update(target, &mut sample);
+                    if target == mode::Target::current() {
+                        snap = sample;
+                        break;
+                    }
+                    sampler = mode::Sampler::default();
+                }
 
                 let changed = {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     // 同语言档案切换时，任务栏文字和中英标记都可能保持原样。
                     let is_changed = snap.session_profile != st.snapshot.session_profile
-                        || (snap.raw.valid && snap.raw != st.snapshot.raw);
+                        || snap.target != st.snapshot.target
+                        || snap.mode != st.snapshot.mode
+                        || snap.raw != st.snapshot.raw;
                     st.snapshot = snap;
                     st.completed_seq = target_seq;
                     if is_changed {
@@ -1103,23 +1137,21 @@ pub fn is_non_text_window(hwnd: HWND) -> bool {
 /// 结合本线程 IMM、任务栏 UIA 模式与最近操作缓存仲裁真实的中英文模式。
 pub fn resolve_native_mode(inp: NativeProbeInput) -> Option<bool> {
     if let Some(manual) = inp.manual_native {
-        if !inp.uia_newer_than_manual {
-            return Some(manual);
-        }
+        return Some(manual);
     }
     if inp.non_text_target || inp.uia_mode == UiaImeMode::Disabled {
         match inp.uia_mode {
             UiaImeMode::Chinese => return Some(true),
             UiaImeMode::English => return Some(false),
             UiaImeMode::Disabled | UiaImeMode::Unknown => {
-                // 无文本输入上下文时不能仅因 OpenStatus=0 误判英文，优先参考 ConversionMode 与最近已确认状态
+                // 无文本输入上下文时不能仅因 OpenStatus=0 误判英文，仅接受明确的原生转换标记
                 if inp
                     .imm_conv
                     .is_some_and(|c| (c & IME_CMODE_NATIVE.0 as usize) != 0)
                 {
                     return Some(true);
                 }
-                return inp.last_known_native;
+                return None;
             }
         }
     }
@@ -1131,12 +1163,11 @@ pub fn resolve_native_mode(inp: NativeProbeInput) -> Option<bool> {
     match inp.uia_mode {
         UiaImeMode::Chinese => Some(true),
         UiaImeMode::English => Some(false),
-        UiaImeMode::Disabled | UiaImeMode::Unknown => inp.imm_eval.or(inp.last_known_native),
+        UiaImeMode::Disabled | UiaImeMode::Unknown => inp.imm_eval,
     }
 }
 
-/// 自动刷新只读本线程输入上下文。跨线程发送 WM_IME_CONTROL 会让正在组词的
-/// 前台应用同步处理顶栏轮询，外部窗口改用任务栏指示器和最近一次有效状态。
+/// UI 线程只读取自己的输入上下文。外部窗口统一使用后台按输入目标采集的快照。
 fn read_imm_open_and_conv(focus: HWND, tid: u32) -> (Option<usize>, Option<usize>) {
     unsafe {
         if tid == GetCurrentThreadId() && !focus.0.is_null() {
@@ -1199,50 +1230,34 @@ fn query_native_with_uia(fg: HWND, uia: &UiaImeSnapshot) -> Option<bool> {
         false
     };
 
-    let manual_info = LAST_MANUAL_NATIVE.lock().ok().and_then(|mut g| {
-        let (val, clicked_at, uia_at_click) = (*g)?;
-        if clicked_at.elapsed() >= Duration::from_millis(500) {
-            *g = None;
+    let target = mode::Target::new(fg, focus, tid);
+    let uia_mode = if uia.target == Some(target) {
+        uia.mode
+    } else {
+        // 切换窗口后旧快照不能用于新窗口，异步请求新数据。
+        request_uia_refresh_throttled(60);
+        UiaImeMode::Unknown
+    };
+    let manual_native = LAST_MANUAL_NATIVE.lock().ok().and_then(|mut guard| {
+        let manual = guard.as_ref()?;
+        if manual.at.elapsed() >= Duration::from_millis(500)
+            || manual.target != target || manual.profile != uia.session_profile
+            || (uia.updated_at.is_some_and(|at| at >= manual.at)
+                && matches!(uia_mode, UiaImeMode::Chinese | UiaImeMode::English))
+        {
+            *guard = None;
             return None;
         }
-        Some((val, clicked_at, uia_at_click))
+        Some(manual.native)
     });
-    let (manual_native, uia_newer_than_manual) = match manual_info {
-        Some((val, clicked_at, uia_at_click)) => {
-            let newer = match (uia.updated_at, uia_at_click) {
-                (Some(cur_t), Some(old_t)) => {
-                    cur_t > old_t && uia.mode != UiaImeMode::Unknown && cur_t >= clicked_at
-                }
-                (Some(cur_t), None) => cur_t >= clicked_at && uia.mode != UiaImeMode::Unknown,
-                _ => false,
-            };
-            let matched_uia = (val && uia.mode == UiaImeMode::Chinese)
-                || (!val && uia.mode == UiaImeMode::English);
-            (Some(val), newer || matched_uia)
-        }
-        None => (None, false),
-    };
-
-    let last_known_native = LAST_KNOWN_NATIVE.lock().ok().and_then(|g| *g);
-    let res = resolve_native_mode(NativeProbeInput {
+    resolve_native_mode(NativeProbeInput {
         non_text_target: non_text,
         imm_conv,
         imm_eval,
         imm_recently_changed,
-        uia_mode: uia.mode,
-        uia_newer_than_manual,
+        uia_mode,
         manual_native,
-        last_known_native,
-    });
-
-    if let Some(v) = res {
-        if !non_text && uia.mode != UiaImeMode::Disabled {
-            if let Ok(mut g) = LAST_KNOWN_NATIVE.lock() {
-                *g = Some(v);
-            }
-        }
-    }
-    res
+    })
 }
 
 /// 测试中查询目标窗口的中英文模式，无法确定时返回空值。
@@ -1278,7 +1293,9 @@ pub fn ime_label(fg: HWND) -> String {
     if cur_chinese {
         return match query_native_with_uia(fg, &uia) {
             Some(false) => "英".into(),
-            Some(true) | None => "中".into(),
+            Some(true) => "中".into(),
+            // 系统未提供模式时只表示中文布局，避免误报正在输入中文。
+            None => "ZH".into(),
         };
     }
     let label_lang = if non_text {
@@ -1295,16 +1312,15 @@ pub fn ime_label(fg: HWND) -> String {
 /// 顶部栏输入法悬停提示与状态文本（如「微信输入法 · 中文模式」）。
 pub fn ime_tooltip_text(fg: HWND) -> String {
     let state = query_ime_state(fg);
-    if state.active_name.is_empty() {
-        return if state.cur_chinese {
-            if state.native { "中文模式" } else { "英文模式" }.into()
-        } else {
-            ime_label(fg)
-        };
-    }
     if state.cur_chinese {
-        let mode = if state.native { "中文模式" } else { "英文模式" };
-        format!("{} · {mode}", state.active_name)
+        let mode = match state.native {
+            Some(true) => "中文模式",
+            Some(false) => "英文模式",
+            None => "模式未知",
+        };
+        if state.active_name.is_empty() { mode.into() } else { format!("{} · {mode}", state.active_name) }
+    } else if state.active_name.is_empty() {
+        ime_label(fg)
     } else {
         state.active_name
     }
@@ -1376,12 +1392,14 @@ pub fn set_ime_native(fg: HWND, native: bool) -> bool {
     }
 
     if ok {
-        let uia_ts = get_uia_snapshot(0, false).updated_at;
-        if let Ok(mut g) = LAST_KNOWN_NATIVE.lock() {
-            *g = Some(native);
-        }
+        let profile = get_uia_snapshot(0, false).session_profile;
         if let Ok(mut g) = LAST_MANUAL_NATIVE.lock() {
-            *g = Some((native, Instant::now(), uia_ts));
+            *g = Some(ManualMode {
+                target: mode::Target::new(effective_fg, focus, tid),
+                profile,
+                native,
+                at: Instant::now(),
+            });
         }
         if let Ok(mut g) = LAST_IMM_STATE.lock() {
             *g = Some(ImmTrackState {
@@ -1774,9 +1792,9 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
     let non_text = is_non_text_window(fg);
     let mut cur_chinese = resolve_cur_chinese(non_text, active_lang, &uia);
     let mut native = if cur_chinese {
-        query_native_with_uia(fg, &uia).unwrap_or(true)
+        query_native_with_uia(fg, &uia)
     } else {
-        false
+        None
     };
 
     unsafe {
@@ -1980,9 +1998,9 @@ fn query_ime_state_inner(fg: HWND, refresh_uia: bool) -> ImeStateSnapshot {
                     if non_text && items[idx].is_chinese != cur_chinese {
                         cur_chinese = items[idx].is_chinese;
                         native = if cur_chinese {
-                            query_native_with_uia(fg, &uia).unwrap_or(true)
+                            query_native_with_uia(fg, &uia)
                         } else {
-                            false
+                            None
                         };
                     }
                 } else {
@@ -2238,6 +2256,7 @@ mod tests {
     fn shared_tray_icon_names_distinguish_pinyin_mode_from_profile() {
         // Win11 的模式和档案按钮可能共用 AutomationId，且排列顺序不固定。
         let id = "SystemTrayIcon";
+        assert!(is_mode_button(id, "任务栏输入指示 单击右键查看微信输入法设置"));
         assert!(!is_mode_button(id, "任务栏输入指示 简体中文(中国大陆)\n微软拼音"));
         for (name, mode) in [
             ("任务栏输入指示 中文模式", UiaImeMode::Chinese),
@@ -2471,7 +2490,7 @@ mod tests {
     #[test]
     fn resolve_native_mode_prevents_startup_false_english_and_honors_shift() {
         // 启动时桌面/无焦点窗口报 OpenStatus=0，但任务栏 UIA 已禁用且 ConversionMode 为 0：
-        // 不得误判为英文（返回 None 交给默认中文或保留上次已知状态）
+        // 不得误判为英文（返回 None 表示只知道布局）
         assert_eq!(
             resolve_native_mode(NativeProbeInput {
                 non_text_target: true,
@@ -2479,26 +2498,22 @@ mod tests {
                 imm_eval: Some(false),
                 imm_recently_changed: false,
                 uia_mode: UiaImeMode::Disabled,
-                uia_newer_than_manual: false,
                 manual_native: None,
-                last_known_native: None,
             }),
             None
         );
 
-        // 若上次已明确切到英文，再回到桌面/无焦点窗口应保持英文
+        // 桌面没有明确模式时不能沿用其他窗口的英文状态。
         assert_eq!(
             resolve_native_mode(NativeProbeInput {
                 non_text_target: true,
-                imm_conv: Some(0),
-                imm_eval: Some(false),
+                imm_conv: None,
+                imm_eval: None,
                 imm_recently_changed: false,
-                uia_mode: UiaImeMode::Disabled,
-                uia_newer_than_manual: false,
+                uia_mode: UiaImeMode::Unknown,
                 manual_native: None,
-                last_known_native: Some(false),
             }),
-            Some(false)
+            None
         );
 
         // 终端/浏览器窗口 IMM 报 false，但任务栏 UIA 明确显示中文模式 -> 应判中文
@@ -2509,9 +2524,7 @@ mod tests {
                 imm_eval: Some(false),
                 imm_recently_changed: false,
                 uia_mode: UiaImeMode::Chinese,
-                uia_newer_than_manual: false,
                 manual_native: None,
-                last_known_native: Some(false),
             }),
             Some(true)
         );
@@ -2524,9 +2537,7 @@ mod tests {
                 imm_eval: Some(false),
                 imm_recently_changed: true,
                 uia_mode: UiaImeMode::Chinese,
-                uia_newer_than_manual: false,
                 manual_native: None,
-                last_known_native: Some(true),
             }),
             Some(false)
         );
@@ -2539,9 +2550,7 @@ mod tests {
                 imm_eval: Some(true),
                 imm_recently_changed: false,
                 uia_mode: UiaImeMode::Chinese,
-                uia_newer_than_manual: false,
                 manual_native: Some(false),
-                last_known_native: Some(true),
             }),
             Some(false)
         );
