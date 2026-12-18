@@ -255,6 +255,37 @@ fn inside_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+/// 触控板一次横滑会产生多次水平滚动消息，累计到一格后忽略同向惯性。
+#[derive(Default)]
+struct HorizontalScroll {
+    last: Option<Instant>,
+    accumulated: i32,
+}
+
+impl HorizontalScroll {
+    /// 停顿或反向时重新累计。Windows 水平滚动正值向右，对应下一页。
+    fn page_step(&mut self, delta: i16, now: Instant) -> Option<i32> {
+        // 连续消息之间超过 150 毫秒视为新手势。
+        const GAP: Duration = Duration::from_millis(150);
+        let delta = i32::from(delta);
+        if delta == 0 {
+            return None;
+        }
+        if self.last.is_some_and(|last| now.duration_since(last) >= GAP)
+            || self.accumulated.signum() != delta.signum()
+        {
+            self.accumulated = 0;
+        }
+        self.last = Some(now);
+        let threshold = WHEEL_DELTA as i32;
+        if self.accumulated.abs() >= threshold {
+            return None;
+        }
+        self.accumulated += delta;
+        (self.accumulated.abs() >= threshold).then_some(delta.signum())
+    }
+}
+
 /// 基于近期水平拖动样本窗口计算脱手水平速度，静止超过阈值则速度归零防误翻。
 fn compute_drag_vx_at(samples: &mut VecDeque<(i32, Instant)>, now: Instant) -> f32 {
     let Some(&(last_x, last_t)) = samples.back() else {
@@ -769,6 +800,8 @@ pub struct Launchpad {
     last_show_scan_at: Option<Instant>,
     pub add_hwnd: HWND,
     pub folder_hwnd: HWND,
+    // 主网格和文件夹共用同一段横滑，避免惯性穿透到另一层。
+    horizontal_scroll: HorizontalScroll,
     // 文件夹展开态与拖拽图标状态
     open_folder_id: Option<String>,
     folder_page: usize,
@@ -874,6 +907,7 @@ impl Launchpad {
             add_hwnd: HWND::default(),
             folder_hwnd: HWND::default(),
             open_folder_id: None,
+            horizontal_scroll: HorizontalScroll::default(),
             folder_page: 0,
             folder_hover: None,
             pressed_folder: None,
@@ -1845,6 +1879,7 @@ impl Launchpad {
         if self.exiting {
             return;
         }
+        self.horizontal_scroll = HorizontalScroll::default();
         let opening = Instant::now();
         launch::bump_launch_seq();
         self.in_menu = false;
@@ -3527,17 +3562,26 @@ impl Launchpad {
                 }
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 if self.context_menu.is_some() {
                     self.context_menu = None;
                     self.invalidate();
                     return LRESULT(0);
                 }
                 let delta = get_wheel_delta(wparam.0);
-                if self.open_folder_id.is_some() {
-                    self.change_folder_page(if delta > 0 { -1 } else { 1 });
+                let step = if msg == WM_MOUSEHWHEEL {
+                    let Some(step) = self.horizontal_scroll.page_step(delta, Instant::now()) else {
+                        return LRESULT(0);
+                    };
+                    step
                 } else {
-                    self.change_page(if delta > 0 { -1 } else { 1 });
+                    // 保留垂直滚轮向上翻到上一页的行为。
+                    -i32::from(delta).signum()
+                };
+                if self.open_folder_id.is_some() {
+                    self.change_folder_page(step);
+                } else {
+                    self.change_page(step);
                 }
                 LRESULT(0)
             }
@@ -4178,6 +4222,32 @@ unsafe extern "system" fn edit_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_scroll_groups_fine_deltas_and_inertia() {
+        let mut scroll = HorizontalScroll::default();
+        let start = Instant::now();
+        let mut step = |delta, ms| scroll.page_step(delta, start + Duration::from_millis(ms));
+        assert_eq!(step(40, 0), None);
+        assert_eq!(step(80, 10), Some(1));
+        assert_eq!(step(120, 100), None);
+        assert_eq!(step(240, 200), None);
+        assert_eq!(step(120, 400), Some(1));
+        assert_eq!(step(-120, 410), Some(-1));
+        assert_eq!(step(-120, 420), None);
+    }
+
+    #[test]
+    fn horizontal_scroll_discards_stale_and_reversed_motion() {
+        let mut scroll = HorizontalScroll::default();
+        let start = Instant::now();
+        assert_eq!(scroll.page_step(100, start), None);
+        let later = start + Duration::from_millis(200);
+        assert_eq!(scroll.page_step(60, later), None);
+        assert_eq!(scroll.page_step(-60, later), None);
+        assert_eq!(scroll.page_step(0, later), None);
+        assert_eq!(scroll.page_step(-60, later), Some(-1));
+    }
 
     #[test]
     fn opening_fade_uses_render_time_and_never_starts_invisible() {
