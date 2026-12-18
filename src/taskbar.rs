@@ -743,12 +743,23 @@ unsafe extern "system" fn on_show_event(
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
-    let hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
-    if hidden.contains(&(hwnd.0 as isize)) {
+    if is_hidden(hwnd) {
         let main = *MAIN_HWND.lock().unwrap_or_else(|e| e.into_inner());
         if main != 0 {
             let _ = PostMessageW(HWND(main as *mut _), WM_APP_TASKBAR_RESHOW, WPARAM(0), LPARAM(hwnd.0 as isize));
         }
+        return;
+    }
+    // UIA 通过隐藏的折叠区弹出菜单时，Explorer 可能重新聚焦该面板并延迟显示底部提示。
+    // 只收起隐藏面板直接拥有的 XAML 浮窗，保留应用菜单的前台状态和用户打开的面板。
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow, GW_OWNER};
+    let panel = GetForegroundWindow();
+    if !panel.0.is_null() && !IsWindowVisible(panel).as_bool()
+        && GetWindow(hwnd, GW_OWNER) == Ok(panel)
+        && class_name(panel) == "TopLevelWindowForOverflowXamlIsland"
+        && class_name(hwnd) == "Xaml_WindowedPopupClass"
+    {
+        hide_window(hwnd);
     }
 }
 

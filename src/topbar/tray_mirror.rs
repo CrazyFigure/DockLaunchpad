@@ -929,20 +929,29 @@ impl TrayReveal {
         }
         Some(Self { peek, cover, overflow_cover: None, opened_overflow: None })
     }
-}
 
-impl Drop for TrayReveal {
-    fn drop(&mut self) {
+    /// 菜单派发前和最终清理共用同一套所有权检查，避免收起用户自行打开的折叠区。
+    fn hide_borrowed(&self) -> bool {
         // 借用撤销后显隐已由 TaskbarController 接管，旧线程只能退出。
         let hidden = self.peek.set_visible(false);
 
         if let Some(opened) = self.opened_overflow.filter(|_| hidden) {
             crate::taskbar::hide_window(opened);
         }
-        wait_until(|| {
-            (!hidden || !crate::taskbar::is_visible(self.peek.hwnd()))
-                && (!hidden || self.opened_overflow.is_none_or(|hwnd| !crate::taskbar::is_visible(hwnd)))
-        });
+        hidden
+    }
+
+    fn borrowed_hidden(&self) -> bool {
+        !crate::taskbar::is_visible(self.peek.hwnd())
+            && self.opened_overflow.is_none_or(|hwnd| !crate::taskbar::is_visible(hwnd))
+    }
+}
+
+impl Drop for TrayReveal {
+    fn drop(&mut self) {
+        if self.hide_borrowed() {
+            wait_until(|| self.borrowed_hidden());
+        }
         if self.cover.is_some() {
             unsafe { let _ = DwmFlush(); }
         }
@@ -2238,6 +2247,12 @@ enum TrayMouseAction {
     Right,
 }
 
+/// 折叠区仅对明确属于外部进程的菜单提前收回。Shell 自己的菜单依赖可见面板计算位置，
+/// 归属不明或面板由用户打开时也保留原有派发顺序。
+fn hide_before_menu(overflow: bool, opened_here: bool, owners: &[u32], tray_pid: u32) -> bool {
+    !overflow || (opened_here && !owners.is_empty() && !owners.contains(&tray_pid))
+}
+
 /// 在 UIA 未提供动作时，把一组完整鼠标事件交给仍在该位置的原生按钮。
 fn click_button(button: &NativeButton, action: TrayMouseAction, cancel: &CancelSignal) -> (bool, Option<CursorMove>) {
     let Some(rect) = (unsafe { button.element.CurrentBoundingRectangle().ok() }) else {
@@ -2510,11 +2525,15 @@ fn invoke(
         let element = button.element.cast::<IUIAutomationElement3>().ok();
         let mouse_first = cache.menu_uses_mouse(&button.item.key);
         // 无激活自绘菜单依赖原前台，弹出后再隐藏 Explorer 会令它立即失焦关闭。
-        // 主区 UIA 控件可以跨显隐使用，先收回借用，再由同一控件打开菜单。
-        let borrowed = reveal.as_ref().filter(|_| !button.item.overflow && !mouse_first && element.is_some());
+        // 主区及本次打开的折叠区先收回借用，等显隐切换完成后再通过同一控件弹出菜单。
+        let borrowed = reveal.as_ref().filter(|display| {
+            !mouse_first && element.is_some()
+                && hide_before_menu(button.item.overflow, display.opened_overflow.is_some(), &pids, tray_pid)
+        });
         if let Some(display) = borrowed {
-            display.peek.set_visible(false);
-            wait_until_cancel(cancel, || !crate::taskbar::is_visible(tray));
+            if display.hide_borrowed() {
+                wait_until_cancel(cancel, || display.borrowed_hidden());
+            }
         }
         let opened = MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated)
             .open_at(
@@ -2525,6 +2544,11 @@ fn invoke(
                     if let Some(display) = borrowed.filter(|_| !stopped()) {
                         if display.peek.set_visible(true) {
                             wait_until_cancel(cancel, || surface_on_screen(tray));
+                            // 仅无激活恢复原面板，避免再次切换前台。点击前仍由 click_button 校验命中。
+                            if let Some(panel) = display.opened_overflow.filter(|_| !stopped()) {
+                                unsafe { let _ = ShowWindowAsync(panel, SW_SHOWNOACTIVATE); }
+                                wait_until_cancel(cancel, || surface_on_screen(panel));
+                            }
                         }
                     }
                     if stopped() { (false, None) } else { click_button(button, TrayMouseAction::Right, cancel) }
@@ -3449,6 +3473,16 @@ fn normalize_square(px: &IconPixels, size: u32) -> Option<IconPixels> {
 mod tests {
     use super::*;
     use crate::monitor::{RuntimeApp, WinInfo};
+
+    /// 主区沿用原有流程，折叠区只提前收回本次借用且不属于 Shell 的菜单来源。
+    #[test]
+    fn menu_preparation_preserves_shell_and_user_opened_overflow() {
+        assert!(hide_before_menu(false, false, &[], 1));
+        assert!(hide_before_menu(true, true, &[2, 3], 1));
+        assert!(!hide_before_menu(true, false, &[2], 1));
+        assert!(!hide_before_menu(true, true, &[1, 2], 1));
+        assert!(!hide_before_menu(true, true, &[], 1));
+    }
 
     fn tray_item(tooltip: &str, overflow: bool) -> TrayItem {
         let key = tray_key(tooltip, 0);
