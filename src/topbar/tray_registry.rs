@@ -307,6 +307,23 @@ unsafe extern "system" fn collect_window_pid(hwnd: HWND, data: LPARAM) -> BOOL {
     true.into()
 }
 
+/// WindowsApps 升级后 Shell 可能仍为活动 GUID 返回旧安装路径。只忽略包目录中
+/// 四段数字组成的版本号，保留包名、架构、资源、发布者和完整的包内相对路径。
+pub(super) fn package_exe_key(path: &str) -> Option<String> {
+    let (_, packaged) = path.split_once(r"\windowsapps\")?;
+    let (dir, relative) = packaged.split_once('\\')?;
+    let mut parts = dir.split('_');
+    let (name, version, arch, resource, publisher) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || name.is_empty() || arch.is_empty() || publisher.is_empty()
+        || !relative.ends_with(".exe") || relative.split('\\').any(|p| matches!(p, "" | "." | ".."))
+        || version.split('.').count() != 4 || !version.split('.').all(|n| n.parse::<u16>().is_ok())
+    {
+        return None;
+    }
+    Some(format!(r"{name}_{arch}_{resource}_{publisher}\{relative}"))
+}
+
 /// 一次扫描/点击内复用的窗口索引。
 ///
 /// 历史实现里 `active_registrations` 与每次 `exe_pids` 调用都会各自重新枚举全桌面窗口、
@@ -314,6 +331,8 @@ unsafe extern "system" fn collect_window_pid(hwnd: HWND, data: LPARAM) -> BOOL {
 pub(super) struct WindowIndex {
     /// 小写规范化 exe 路径 → 该 exe 拥有的全部窗口（含消息窗口）。
     by_exe: HashMap<String, Vec<HWND>>,
+    /// 同一个包内程序存在多个运行版本时禁止推断，仍允许精确路径命中。
+    packaged: HashMap<String, Option<String>>,
     /// 窗口句柄 → 进程 ID，避免重复 `GetWindowThreadProcessId`。
     pid_of: HashMap<isize, u32>,
 }
@@ -343,7 +362,27 @@ impl WindowIndex {
             }
             by_exe.entry(exe).or_default().extend(windows);
         }
-        Self { by_exe, pid_of }
+        Self::from_windows(by_exe, pid_of)
+    }
+
+    /// 按路径建索引，多个同路径的辅助进程不会被误当成不同版本。
+    fn from_windows(by_exe: HashMap<String, Vec<HWND>>, pid_of: HashMap<isize, u32>) -> Self {
+        let mut packaged = HashMap::new();
+        for exe in by_exe.keys() {
+            if let Some(key) = package_exe_key(exe) {
+                packaged.entry(key).and_modify(|slot| *slot = None).or_insert_with(|| Some(exe.clone()));
+            }
+        }
+        Self { by_exe, pid_of, packaged }
+    }
+
+    /// 必须在查询回调、进程和构建图标之前统一路径，注册键仍使用 Shell 原始身份。
+    fn resolve_exe(&self, registered: String) -> String {
+        let path = canonical_exe_lower(&registered);
+        if self.by_exe.contains_key(&path) {
+            return registered;
+        }
+        package_exe_key(&path).and_then(|key| self.packaged.get(&key)?.clone()).unwrap_or(registered)
     }
 
     /// 指定 exe 当前拥有的全部窗口。
@@ -511,6 +550,7 @@ pub(super) fn active_registrations(
         else {
             continue;
         };
+        let exe = windows_index.resolve_exe(exe);
         let exe_key = canonical_exe_lower(&exe);
         let file = exe_key.rsplit(['\\', '/']).next().unwrap_or(&exe_key);
         if matches!(file, "docklaunchpad.exe") {
@@ -909,6 +949,30 @@ pub fn recover_promotions_for_pid(store: &crate::config::Store, target_pid: u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_tray_path_follows_only_one_running_version() {
+        let old = r"c:\program files\windowsapps\example_1.0.0.0_x64__publisher\app\chat.exe";
+        let current = old.replace("1.0", "2.0");
+        let index = |paths: &[&str]| WindowIndex::from_windows(
+            paths.iter().map(|path| (path.to_string(), vec![HWND(7 as _)])).collect(),
+            HashMap::from([(7, 12)]),
+        );
+        let live = index(&[&current]);
+        let resolved = live.resolve_exe(old.to_uppercase());
+        assert_eq!(resolved, current);
+        assert_eq!(live.exe_pids(&resolved), [12]);
+        // 同名程序、同包的其他入口及无效包目录不允许靠文件名合并。
+        for other in [old.replace("publisher", "another"), old.replace("example", "other"),
+            old.replace(r"\app\", r"\helper\"), old.replace("x64", "arm64"), old.replace("1.0.0.0", "unknown"),
+            old.replace("windowsapps", "programs"), old.replace("chat.exe", "tool.exe")] {
+            assert_eq!(live.resolve_exe(other.clone()), other);
+        }
+        let both = index(&[old, &current]);
+        assert_eq!(both.resolve_exe(old.into()), old);
+        let third = old.replace("1.0", "3.0");
+        assert_eq!(both.resolve_exe(third.clone()), third);
+    }
 
     #[test]
     fn shared_uid_callbacks_keep_distinct_pin_ids() {

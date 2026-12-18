@@ -10,17 +10,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, SetLastError, BOOL, COLORREF, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM,
+    GetLastError, SetLastError, BOOL, COLORREF, ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgnBox, MonitorFromWindow, RedrawWindow, SetWindowRgn,
     HRGN, MONITOR_DEFAULTTONULL, NULLREGION, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, SIMPLEREGION,
 };
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::Storage::Packaging::Appx::{GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH};
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -188,38 +187,6 @@ pub fn canonical_exe_lower(path: &str) -> String {
 /// 进程映像文件名（小写长路径），失败返回空串。
 pub fn process_image(pid: u32) -> String {
     canonical_exe_lower(&process_image_raw(pid))
-}
-
-/// 判断目标进程是否处于管理员提权（或受 UIPI 保护）状态，用于决定点击后的光标提前归位策略。
-pub fn is_process_elevated(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => h,
-            Err(err) => return err.code() == ERROR_ACCESS_DENIED.to_hresult(),
-        };
-        let mut token = windows::Win32::Foundation::HANDLE::default();
-        let elevated = if OpenProcessToken(handle, TOKEN_QUERY, &mut token).is_ok() {
-            let mut info = TOKEN_ELEVATION::default();
-            let mut size = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                Some((&mut info as *mut TOKEN_ELEVATION).cast()),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut size,
-            )
-            .is_ok();
-            let _ = windows::Win32::Foundation::CloseHandle(token);
-            ok && info.TokenIsElevated != 0
-        } else {
-            false
-        };
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-        elevated
-    }
 }
 
 pub fn window_pid(hwnd: HWND) -> u32 {
@@ -1234,13 +1201,11 @@ mod tests {
     }
 
     #[test]
-    fn exe_normalization_and_elevation_checks_work_safely() {
+    fn exe_normalization_handles_empty_and_extended_paths() {
         assert_eq!(canonical_exe_lower(""), "");
         assert_eq!(
             canonical_exe_lower(r"\\?\C:\Software\WeMeet\WeMeetApp.exe"),
             r"c:\software\wemeet\wemeetapp.exe"
         );
-        assert!(!is_process_elevated(0));
-        assert_eq!(is_process_elevated(std::process::id()), crate::win32::is_process_elevated());
     }
 }

@@ -5914,7 +5914,7 @@ impl App {
         if self.tray_tip.owner() == Some(hwnd) {
             self.tray_tip.clear(self.hwnd);
         }
-        // 忽略右键兜底归还光标期间滞后到达的 WM_MOUSELEAVE，仅在物理光标确实移出图标后解除抑制
+        // 忽略原生菜单接管期间滞后到达的 WM_MOUSELEAVE，仅在物理光标确实移出图标后解除抑制
         if self
             .tray_gate
             .suppressed
@@ -6044,7 +6044,7 @@ impl App {
             // 用户已点开该图标：立即停止提醒，不等任何后台判定（主托盘区与折叠区一视同仁）。
             self.acknowledge_tray_item(&item.key, item.uia_key.as_deref());
             if right {
-                // 右键请求发起即锁定当前来源图标的提示抑制，覆盖光标临时迁出与归还全过程
+                // 右键请求发起即锁定当前来源图标的提示抑制，避免菜单出现前闪出提示
                 self.set_tray_context(owner, item.key.clone(), is_popover);
             }
         }
@@ -7455,7 +7455,7 @@ impl App {
         if self.tray_tip.owner() == Some(hwnd) {
             self.tray_tip.clear(self.hwnd);
         }
-        // 忽略右键兜底归还光标期间滞后到达的 WM_MOUSELEAVE，仅在物理光标确实移出图标后解除抑制
+        // 忽略原生菜单接管期间滞后到达的 WM_MOUSELEAVE，仅在物理光标确实移出图标后解除抑制
         if self
             .tray_gate
             .suppressed

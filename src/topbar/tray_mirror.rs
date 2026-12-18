@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     VK_B, VK_LWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -38,8 +38,8 @@ use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDAT
 
 use crate::ui::{DibTarget, IconPixels};
 use crate::win32::fnv1a64;
-use crate::taskbar::{canonical_exe_lower, is_process_elevated, primary_taskbar, TrayPeek};
-use super::tray_popup::{self, CancelSignal, CoverContext, CursorMove, DesktopCover, MenuPlacement};
+use crate::taskbar::{canonical_exe_lower, primary_taskbar, TrayPeek};
+use super::tray_popup::{self, CancelSignal, CoverContext, DesktopCover, MenuPlacement};
 use super::tray_registry::{self, Registration};
 
 pub const WM_APP_TRAY_ITEMS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 31;
@@ -394,6 +394,14 @@ pub fn resolve_pinned_keys(saved_keys: &[String], items: &[TrayItem]) -> Vec<Str
             app_key.as_ref().and_then(|key| items.iter().filter(|item| item.registration.is_some() && item.legacy_keys.contains(key))
                 .min_by_key(|item| item.registration)
                 .or_else(|| items.iter().find(|item| &item.key == key)))
+                // 升级前若只固定了窗口，旧路径不再出现。仅单一原生入口可以接替其固定位置。
+                .or_else(|| {
+                    let package = tray_registry::package_exe_key(app_key.as_deref()?.strip_prefix("app:")?)?;
+                    let mut candidates = items.iter().filter(|item| item.registration.is_some()
+                        && item.app_exe.as_deref().and_then(|exe| tray_registry::package_exe_key(&canonical_exe_lower(exe)))
+                            .as_ref() == Some(&package));
+                    candidates.next().filter(|_| candidates.next().is_none())
+                })
                 .or_else(|| matches.next().filter(|_| matches.next().is_none()))
                 .map_or(saved, |item| &item.key)
         };
@@ -460,12 +468,17 @@ impl TraySnapshot {
                 if !next.iter().any(|item| item.key == fallback.key) {
                     // 未打开的区域沿用上次看到的提示文字，同时更新其注册布局。
                     let item = items.iter().find(|item| item.key == fallback.key)
-                        .map(|old| TrayItem { overflow: fallback.overflow, owner_pid: fallback.owner_pid,
-                            legacy_slot: fallback.legacy_slot,
-                            // 实例身份必须跟随注册项刷新，否则多开实例会沿用上一轮的错误归属。
-                            callback_hwnd: fallback.callback_hwnd, callback_uid: fallback.callback_uid,
-                            owner_pids: fallback.owner_pids.clone(), app_exe: fallback.app_exe.clone(),
-                            app_icon_key: fallback.app_icon_key.clone(), ..old.clone() })
+                        .map(|old| {
+                            // 注册信息与窗口别名必须一起刷新，保留 UIA 记录的动态提示和按钮键。
+                            let mut item = fallback.clone();
+                            item.native_tip = old.native_tip.clone().or(item.native_tip);
+                            for key in &old.legacy_keys {
+                                if !key.starts_with("app:") && !item.legacy_keys.contains(key) {
+                                    item.legacy_keys.push(key.clone());
+                                }
+                            }
+                            item
+                        })
                         .unwrap_or(fallback);
                     next.push(item);
                 }
@@ -2244,7 +2257,6 @@ fn find_target<'a>(
 enum TrayMouseAction {
     Left,
     DoubleLeft,
-    Right,
 }
 
 /// 折叠区仅对明确属于外部进程的菜单提前收回。Shell 自己的菜单依赖可见面板计算位置，
@@ -2254,51 +2266,42 @@ fn hide_before_menu(overflow: bool, opened_here: bool, owners: &[u32], tray_pid:
 }
 
 /// 在 UIA 未提供动作时，把一组完整鼠标事件交给仍在该位置的原生按钮。
-fn click_button(button: &NativeButton, action: TrayMouseAction, cancel: &CancelSignal) -> (bool, Option<CursorMove>) {
+fn click_button(button: &NativeButton, action: TrayMouseAction, cancel: &CancelSignal) -> bool {
     let Some(rect) = (unsafe { button.element.CurrentBoundingRectangle().ok() }) else {
-        return (false, None);
+        return false;
     };
     let point = center(rect);
     // UIA 关联结果与当前布局必须一致，且点击前不得有尚未释放的用户按键。
     if rect != button.button_rect || !belongs_to(button.root, point)
         || crate::topbar::any_mouse_button_down() || cancel.is_canceled()
     {
-        return (false, None);
+        return false;
     }
 
     let mut origin = POINT::default();
     if unsafe { GetCursorPos(&mut origin) }.is_err() {
-        return (false, None);
+        return false;
     }
     let _cursor = tray_popup::SyntheticCursorGuard::enter();
     let Some(moved_to) = tray_popup::move_cursor_verified(point) else {
-        return (false, None);
+        return false;
     };
-    let cursor_move = CursorMove { restore_to: origin, moved_to };
     let sent = if moved_to == point && belongs_to(button.root, point)
         && !crate::topbar::any_mouse_button_down() && !cancel.is_canceled()
     {
-        if action == TrayMouseAction::Right {
-            MenuPlacement::set_live_source(point);
-        }
         send_tray_mouse_click(action)
     } else {
         false
     };
-    if sent && action == TrayMouseAction::Right {
-        (true, Some(cursor_move))
-    } else {
-        // 用户已移动光标时保留其新位置。
-        tray_popup::restore_cursor_near(origin, moved_to, 2);
-        (sent, None)
-    }
+    // 仅左键激活需要模拟点击，用户已移动光标时保留新位置。
+    tray_popup::restore_cursor_near(origin, moved_to, 2);
+    sent
 }
 
 /// 按下与抬起在同一批次入队，标记用于阻止 WinDock 消费自己的合成点击。
 fn send_tray_mouse_click(action: TrayMouseAction) -> bool {
     // 双击必须在同一批输入中完成，避免分次移动光标后第二击落到别处。
-    let (down, up) = if action == TrayMouseAction::Right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) }
-        else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+    let (down, up) = (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
     let events = [down, up, down, up].map(|flags| INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT {
@@ -2391,7 +2394,7 @@ fn retry_double_click(
     {
         return false;
     }
-    click_button(button, TrayMouseAction::DoubleLeft, cancel).0
+    click_button(button, TrayMouseAction::DoubleLeft, cancel)
 }
 
 fn invoke(
@@ -2521,65 +2524,45 @@ fn invoke(
         pids.sort_unstable();
         pids.dedup();
         let exes: Vec<_> = button.item.app_exe.iter().chain(item.app_exe.iter()).cloned().collect();
-        let elevated = pids.iter().any(|&pid| is_process_elevated(pid));
-        let element = button.element.cast::<IUIAutomationElement3>().ok();
-        let mouse_first = cache.menu_uses_mouse(&button.item.key);
-        // 无激活自绘菜单依赖原前台，弹出后再隐藏 Explorer 会令它立即失焦关闭。
-        // 主区及本次打开的折叠区先收回借用，等显隐切换完成后再通过同一控件弹出菜单。
-        let borrowed = reveal.as_ref().filter(|display| {
-            !mouse_first && element.is_some()
-                && hide_before_menu(button.item.overflow, display.opened_overflow.is_some(), &pids, tray_pid)
-        });
-        if let Some(display) = borrowed {
-            if display.hide_borrowed() {
-                wait_until_cancel(cancel, || display.borrowed_hidden());
-            }
-        }
-        let placement = || MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes, elevated);
-        let show = || element.as_ref().is_some_and(|el| !cancel.is_canceled() && unsafe { el.ShowContextMenu().is_ok() });
-        let key = &button.item.key;
-        let learned = cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
-            .filter(|(pid, _, _)| !mouse_first && pids.contains(pid));
         let input = tray_popup::last_input_tick();
-        let seeded = learned.and_then(|(_, dpi, height)| placement().open_upward(dpi, height, show));
-        let calibrated = seeded.is_some();
-        let mut opened = seeded.unwrap_or_else(|| placement().open_at(
-                mouse_first,
-                show,
-                || {
-                    // 旧版控件隐藏后可能失效，仅在 UIA 明确失败时恢复原生按钮并重新校验落点。
-                    if let Some(display) = borrowed.filter(|_| !stopped()) {
-                        if display.peek.set_visible(true) {
-                            wait_until_cancel(cancel, || surface_on_screen(tray));
-                            // 仅无激活恢复原面板，避免再次切换前台。点击前仍由 click_button 校验命中。
-                            if let Some(panel) = display.opened_overflow.filter(|_| !stopped()) {
-                                unsafe { let _ = ShowWindowAsync(panel, SW_SHOWNOACTIVATE); }
-                                wait_until_cancel(cancel, || surface_on_screen(panel));
-                            }
-                        }
-                    }
-                    if stopped() { (false, None) } else { click_button(button, TrayMouseAction::Right, cancel) }
-                },
-            ));
-        // 仅当应用把分层菜单截在屏幕上沿，且用户没有继续操作时，用同一 UIA 控件校准一次。
-        // 后续直接采用实测高度，不重放鼠标按键，也不为未捕获到的菜单补发请求。
-        if let Some((pid, dpi, height)) = opened.clipped_upward_menu(anchor, cursor, &pids) {
-            if !calibrated && !stopped() && input.is_some_and(|tick| cancel.can_retry_click(tick)) {
-                if let Some(corrected) = placement().open_upward(dpi, height, show) {
-                    if corrected.window.is_some() {
-                        opened = corrected;
-                    }
+        // 先收回借用再调用 UIA，避免自绘菜单被 Explorer 收起时的焦点变化关闭。
+        let borrowed = reveal.as_ref().filter(|display| {
+            hide_before_menu(button.item.overflow, display.opened_overflow.is_some(), &pids, tray_pid)
+        });
+        let show = |target: &NativeButton| {
+            let Ok(element) = target.element.cast::<IUIAutomationElement3>() else { return false };
+            if let Some(display) = borrowed {
+                if display.hide_borrowed() {
+                    wait_until_cancel(cancel, || display.borrowed_hidden());
                 }
             }
-            if opened.upward_position_matches(anchor, pid) {
-                cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (pid, dpi, height));
-            }
-        }
-        if let Some((pid, _, _)) = learned.filter(|_| calibrated) {
-            if !opened.upward_position_matches(anchor, pid) {
-                cache.upward_menus.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
-            }
-        }
+            !cancel.is_canceled() && unsafe { element.ShowContextMenu().is_ok() }
+        };
+        let mut opened = MenuPlacement::new(anchor, center(button.button_rect), cursor, &item.app_hwnds, &pids, &exes)
+            .open_at(|| {
+                if show(button) {
+                    return true;
+                }
+                // 旧控件可能在显隐切换时失效。仅明确失败且没有新输入时重新定位同一按钮一次。
+                let retry = || !stopped() && input.is_some_and(|tick| cancel.can_retry_click(tick));
+                if !retry() { return false; }
+                if let Some(display) = borrowed {
+                    if !display.peek.set_visible(true) { return false; }
+                    wait_until_cancel(cancel, || surface_on_screen(tray));
+                    if let Some(panel) = display.opened_overflow.filter(|_| retry()) {
+                        unsafe { let _ = ShowWindowAsync(panel, SW_SHOWNOACTIVATE); }
+                        wait_until_cancel(cancel, || surface_on_screen(panel));
+                    }
+                }
+                if !retry() { return false; }
+                let (mut main, mut overflow) = scan_buttons(uia, tray, true);
+                associate(&mut main, &mut overflow);
+                let Some(fresh) = find_target(&button.item, main.iter().flatten().chain(overflow.iter().flatten())) else {
+                    return false;
+                };
+                MenuPlacement::set_live_source(center(fresh.button_rect));
+                retry() && show(fresh)
+            });
         if opened.dispatched && opened.window.is_none() {
             drop(reveal);
             if let Some(tick) = input {
@@ -2587,7 +2570,6 @@ fn invoke(
             }
         }
         if let Some(window) = opened.window {
-            cache.remember_menu_input(&button.item.key, opened.used_mouse);
             return (snapshot, Some(window.0 as isize), None);
         }
         if !opened.dispatched {
@@ -2613,7 +2595,7 @@ fn invoke(
             .find(|entry| Some(entry.id) == button.item.registration))
             .filter(|_| before.is_empty() && !shared_owner && hidden_callback_window(window_item));
         let dispatched = invoke_element(&button.element)
-            || (!cancel.is_canceled() && click_button(button, TrayMouseAction::Left, cancel).0);
+            || (!cancel.is_canceled() && click_button(button, TrayMouseAction::Left, cancel));
         if dispatched {
             let mut input_tick = tray_popup::last_input_tick();
             // 等应用自行切换到前台，或记录一次确实显示在底层的目标窗口。
@@ -2762,9 +2744,6 @@ pub struct TrayIconCache {
     notify_window: isize,
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
-    mouse_menus: Mutex<HashSet<String>>,
-    /// 仅复用同一图标、同一进程及同一缩放下验证过的菜单高度。
-    upward_menus: Mutex<HashMap<String, (u32, u32, i32)>>,
     registrations: Mutex<Option<(u32, u64, Option<Instant>, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
     legacy_owners: Mutex<HashMap<u64, (isize, u32)>>,
@@ -2801,8 +2780,6 @@ impl Default for TrayIconCache {
             notify_window: 0,
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
             bytes: std::sync::atomic::AtomicUsize::new(0),
-            mouse_menus: Default::default(),
-            upward_menus: Default::default(),
             registrations: Default::default(),
             legacy_owners: Default::default(),
             attention: Default::default(),
@@ -3010,19 +2987,6 @@ impl TrayIconCache {
                 }
                 tips.insert(reg_id, tip.to_string());
             }
-        }
-    }
-
-    fn menu_uses_mouse(&self, key: &str) -> bool {
-        self.mouse_menus.lock().unwrap_or_else(|error| error.into_inner()).contains(key)
-    }
-
-    fn remember_menu_input(&self, key: &str, mouse: bool) {
-        let mut keys = self.mouse_menus.lock().unwrap_or_else(|error| error.into_inner());
-        if mouse {
-            keys.insert(key.to_string());
-        } else {
-            keys.remove(key);
         }
     }
 
@@ -3709,6 +3673,34 @@ mod tests {
         assert_eq!(shelf.len(), 2);
         assert_eq!(shelf.iter().find(|item| item.key == "tray:42").unwrap().registration, Some(42));
         assert_eq!(shelf.iter().find(|item| item.key == r"app:c:\second.exe").unwrap().registration, None);
+    }
+
+    /// 注册先于新窗口到达时，后续仅刷新注册信息也应合并窗口，且保留原生菜单和固定位置。
+    #[test]
+    fn package_upgrade_refreshes_shelf_identity_without_merging_distinct_icons() {
+        let old = r"c:\program files\windowsapps\example_1.0.0.0_x64__publisher\app\chat.exe";
+        let current = old.replace("1.0", "2.0");
+        let apps = [RuntimeApp {
+            key: current.clone(), exe: current.clone(), label: "Chat".into(), windows: Vec::new(),
+        }];
+        let mut raw = vec![registered_tray_item(old, 42)];
+        raw[0].native_tip = Some("Chat - 在线".into());
+        let mut generation = 0;
+        for seq in 1..=3 {
+            TraySnapshot {
+                main: Some(Vec::new()), registered: Some(vec![registered_tray_item(&current, 42)]),
+                generation: seq, ..Default::default()
+            }.apply(&mut raw, &mut generation);
+            let shelf = build_shelf_items(&apps, &raw);
+            assert_eq!(shelf.len(), 1);
+            assert_eq!(shelf[0].native_tip.as_deref(), Some("Chat - 在线"));
+            assert_eq!(shelf[0].uia_key.as_deref(), Some("tray:42"));
+            assert_eq!(resolve_pinned_keys(&[format!("app:{old}"), format!("app:{current}")], &shelf), ["tray:42"]);
+        }
+        raw.push(registered_tray_item(&current, 43));
+        let shelf = build_shelf_items(&apps, &raw);
+        assert_eq!(shelf.len(), 2);
+        assert_eq!(resolve_pinned_keys(&[format!("app:{old}")], &shelf), [format!("app:{old}")]);
     }
 
     #[test]
