@@ -1905,7 +1905,7 @@ impl App {
             self.recent_app_windows.insert(window.exe.clone(), (self.snap.foreground, window.pid));
         }
         let cfg = &self.config.dock;
-        let apps = monitor::running_apps();
+        let apps = monitor::dock_apps();
         let mut list = items::build_entries(&self.dock_items, &apps, cfg.show_running_apps);
         if !cfg.show_folders {
             list.right.retain(|f| !matches!(f.kind, FuncKind::Folder(_)));
@@ -6301,6 +6301,7 @@ impl App {
             || self.launchpad_visible()
             || self.has_open_overlay()
             || self.status_panel.is_dragging_slider()
+            || self.window_preview.has_press()
             || self.settings.is_some();
         if interacting {
             return;
@@ -7227,6 +7228,10 @@ impl App {
             PreviewClick::Close(h) => {
                 self.close_window_preview();
                 items::close_window(HWND(h as *mut _));
+            }
+            PreviewClick::Move(source, target) => {
+                monitor::move_preview_window(source, target);
+                self.refresh_entries();
             }
             PreviewClick::None => {}
         }

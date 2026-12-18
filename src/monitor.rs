@@ -1421,6 +1421,9 @@ pub(crate) fn refresh_with_released(released: Vec<ReleasedTop>) -> bool {
         }
     }
     *EXPANDED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = scan.expanded;
+    // 在句柄排序前保存首次观察到的顺序。
+    PREVIEW_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+        .sync(scan.windows.iter().map(|w| (w.hwnd.0 as isize, w.pid)));
     scan.windows.sort_by(|a, b| (a.hwnd.0 as isize).cmp(&(b.hwnd.0 as isize)));
     new_state.windows = scan.windows;
     new_state.covering_apps = scan.covering_apps;
@@ -1445,7 +1448,7 @@ pub(crate) fn refresh_with_released(released: Vec<ReleasedTop>) -> bool {
                 .windows
                 .iter()
                 .zip(new_state.windows.iter())
-                .any(|(a, b)| a.hwnd != b.hwnd || a.title != b.title || a.minimized != b.minimized
+                .any(|(a, b)| a.hwnd != b.hwnd || a.pid != b.pid || a.title != b.title || a.minimized != b.minimized
                     || a.exe != b.exe || a.aumid != b.aumid);
         *cur = new_state;
         changed
@@ -1643,6 +1646,55 @@ fn running_label(name: &str, exe: &str, title: &str) -> String {
     name.to_owned()
 }
 
+/// 仅用于 Dock 预览，避免手动排序改变手势、顶栏和应用图标顺序。
+#[derive(Default)]
+struct PreviewOrder(Vec<(isize, u32)>);
+
+static PREVIEW_ORDER: Mutex<PreviewOrder> = Mutex::new(PreviewOrder(Vec::new()));
+
+impl PreviewOrder {
+    /// 同一轮扫描前可能连续出现多个窗口。按首次显示事件登记，切换焦点不重排。
+    fn observe(&mut self, key: (isize, u32)) {
+        if !self.0.contains(&key) {
+            self.0.push(key);
+        }
+    }
+
+    /// 清除已关闭窗口，用进程号区分复用的句柄。启动前已存在或漏掉事件的窗口
+    /// 只能按从底到顶的枚举顺序补入，让刚打开的前台窗口默认排在最后。
+    fn sync(&mut self, windows: impl DoubleEndedIterator<Item = (isize, u32)> + Clone) {
+        let mut live: std::collections::HashSet<_> = windows.clone().collect();
+        self.0.retain(|key| live.remove(key));
+        if !live.is_empty() {
+            self.0.extend(windows.rev().filter(|key| live.contains(key)));
+        }
+    }
+
+    /// 插入目标卡片所在位置，保留其余窗口的相对顺序。
+    fn move_to(&mut self, source: isize, target: isize) {
+        let index = |h| self.0.iter().position(|&(hwnd, _)| hwnd == h);
+        if let (Some(from), Some(to)) = (index(source), index(target)) {
+            let key = self.0.remove(from);
+            self.0.insert(to, key);
+        }
+    }
+}
+
+pub fn move_preview_window(source: isize, target: isize) {
+    PREVIEW_ORDER.lock().unwrap_or_else(|e| e.into_inner()).move_to(source, target);
+}
+
+/// 只对应用内部的窗口排序，保留原有的应用归并和图标顺序。
+pub fn dock_apps() -> Vec<RuntimeApp> {
+    let mut apps = running_apps();
+    let order = PREVIEW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let ranks: HashMap<_, _> = order.0.iter().copied().enumerate().map(|(i, key)| (key, i)).collect();
+    for app in &mut apps {
+        app.windows.sort_by_key(|w| ranks.get(&(w.hwnd.0 as isize, w.pid)).copied().unwrap_or(usize::MAX));
+    }
+    apps
+}
+
 /// 按进程映像归并运行中的应用（按窗口句柄稳定顺序）。
 pub fn running_apps() -> Vec<RuntimeApp> {
     let snap = snapshot();
@@ -1737,6 +1789,10 @@ unsafe extern "system" fn on_event(
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
+    // 销毁回调到达时句柄可能已经失效，先清除旧顺序，避免同进程复用句柄。
+    if event == EVENT_OBJECT_DESTROY {
+        PREVIEW_ORDER.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|&(h, _)| h != hwnd.0 as isize);
+    }
     // 仅处理顶层窗口事件，避免网页或编辑器内子控件产生海量噪音
     if GetAncestor(hwnd, GA_ROOT) != hwnd {
         return;
@@ -1757,6 +1813,9 @@ unsafe extern "system" fn on_event(
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         remember_foreground(hwnd);
+    } else if event == EVENT_OBJECT_SHOW {
+        let key = (hwnd.0 as isize, window_pid(hwnd));
+        PREVIEW_ORDER.lock().unwrap_or_else(|e| e.into_inner()).observe(key);
     }
     // 前台切换与最小化/还原事件（含 Win+D 切换桌面与还原）立即投递不丢帧，其余高频移动事件保留 35ms 节流
     let urgent = matches!(
@@ -1791,6 +1850,26 @@ pub fn foreground_monitor() -> Option<MonitorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 新开、焦点切换、双向拖动和句柄复用均保持预期顺序。
+    #[test]
+    fn preview_order_keeps_first_show_and_manual_order_across_scans() {
+        let mut order = PreviewOrder::default();
+        let (a, b, c) = ((90, 1), (20, 1), (10, 3));
+        order.sync([b, a].into_iter());
+        assert_eq!(order.0, [a, b]);
+        order.observe(c);
+        order.observe(a);
+        order.sync([a, c, b].into_iter());
+        assert_eq!(order.0, [a, b, c]);
+        order.move_to(10, 90);
+        order.sync([b, a, c].into_iter());
+        assert_eq!(order.0, [c, a, b]);
+        order.move_to(10, 20);
+        assert_eq!(order.0, [a, b, c]);
+        order.sync([(90, 4), b].into_iter());
+        assert_eq!(order.0, [b, (90, 4)]);
+    }
 
     /// 联想应用商店最小化、无界趣连安装窗正常显示时的实测样式。
     #[test]

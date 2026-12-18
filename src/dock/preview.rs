@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Appearance;
@@ -91,6 +93,7 @@ fn compute_preview_grid(win_count: usize, mon: MonitorInfo) -> PreviewGrid {
 pub enum PreviewClick {
     None,
     Activate(isize),
+    Move(isize, isize),
     Close(isize),
 }
 
@@ -127,6 +130,9 @@ pub struct WindowPreview {
     hover_card: Option<usize>,
     hover_close: Option<usize>,
     pressed_card: Option<usize>,
+    /// 按下后超过拖动阈值才进入排序，拖回原位也不激活窗口。
+    press_origin: Option<(i32, i32)>,
+    dragging: bool,
     pressed_close: Option<usize>,
     font: HFONT,
     font_sub: HFONT,
@@ -152,6 +158,8 @@ impl Default for WindowPreview {
             hover_card: None,
             hover_close: None,
             pressed_card: None,
+            press_origin: None,
+            dragging: false,
             pressed_close: None,
             font: HFONT::default(),
             font_sub: HFONT::default(),
@@ -297,6 +305,7 @@ impl WindowPreview {
         if !self.ensure_window(req.app_ptr, req.monitor.dpi) {
             return;
         }
+        self.cancel_press();
         self.clear_thumbs();
         self.cards.clear();
         self.dock_idx = Some(req.dock_idx);
@@ -307,8 +316,6 @@ impl WindowPreview {
         self.accent = accent_from_config(req.appearance);
         self.hover_card = None;
         self.hover_close = None;
-        self.pressed_card = None;
-        self.pressed_close = None;
 
         unsafe {
             let dark_val = u32::from(self.dark);
@@ -437,6 +444,7 @@ impl WindowPreview {
     }
 
     pub fn close(&mut self) {
+        self.cancel_press();
         self.clear_thumbs();
         self.cards.clear();
         self.dock_idx = None;
@@ -445,8 +453,7 @@ impl WindowPreview {
         self.mouse_in = false;
         self.hover_card = None;
         self.hover_close = None;
-        self.pressed_card = None;
-        self.pressed_close = None;
+
         if self.visible {
             self.visible = false;
             unsafe {
@@ -468,7 +475,29 @@ impl WindowPreview {
         self.destroy_fonts();
     }
 
+    pub fn has_press(&self) -> bool {
+        self.pressed_card.is_some() || self.pressed_close.is_some()
+    }
+
+    /// 收起、刷新或丢失捕获时取消旧按下态，防止松手误操作新位置的窗口。
+    fn cancel_press(&mut self) {
+        self.pressed_card = None;
+        self.pressed_close = None;
+        self.press_origin = None;
+        self.dragging = false;
+        unsafe {
+            if !self.hwnd.is_invalid() && GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        let was_dragging = self.dragging;
+        if let Some((px, py)) = self.press_origin {
+            // 阈值随屏幕 DPI 缩放，轻微抖动仍视为点击。
+            self.dragging |= (x - px).abs().max((y - py).abs()) >= dp(5, self.dpi);
+        }
         self.mouse_in = true;
         let mut hc = None;
         let mut hcl = None;
@@ -481,7 +510,10 @@ impl WindowPreview {
                 break;
             }
         }
-        if hc != self.hover_card || hcl != self.hover_close {
+        if self.dragging {
+            hcl = None;
+        }
+        if hc != self.hover_card || hcl != self.hover_close || was_dragging != self.dragging {
             self.hover_card = hc;
             self.hover_close = hcl;
             unsafe {
@@ -494,8 +526,10 @@ impl WindowPreview {
         self.mouse_in = false;
         self.hover_card = None;
         self.hover_close = None;
-        self.pressed_card = None;
-        self.pressed_close = None;
+        // 捕获中允许拖出后再返回，跨越卡片间隙时保持源卡片不变。
+        if unsafe { GetCapture() } != self.hwnd {
+            self.cancel_press();
+        }
         unsafe {
             let _ = InvalidateRect(self.hwnd, None, false);
         }
@@ -516,27 +550,51 @@ impl WindowPreview {
             }
         }
         if pc != self.pressed_card || pcl != self.pressed_close {
+            self.dragging = false;
+            self.press_origin = pc.filter(|_| self.cards.len() > 1).map(|_| (x, y));
             self.pressed_card = pc;
             self.pressed_close = pcl;
             unsafe {
+                if self.has_press() {
+                    let _ = SetCapture(self.hwnd);
+                }
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
     }
 
     pub fn on_lbutton_up(&mut self, x: i32, y: i32) -> PreviewClick {
-        let pressed_card = self.pressed_card.take();
-        let pressed_close = self.pressed_close.take();
+        let pressed_card = self.pressed_card;
+        let pressed_close = self.pressed_close;
+        // 快速拖动时系统可能合并移动消息，松手前再核对一次最终位移。
+        if self.press_origin.is_some() {
+            self.on_mouse_move(x, y);
+        }
+        let dragging = self.dragging;
+        self.cancel_press();
+        if dragging {
+            // 拖放只改变顺序，即使落在关闭按钮上也不会关窗。
+            unsafe { let _ = InvalidateRect(self.hwnd, None, false); }
+            if let Some(from) = pressed_card {
+                for (to, c) in self.cards.iter().enumerate() {
+                    let r = c.card_rect;
+                    if from != to && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                        return PreviewClick::Move(self.cards[from].hwnd, c.hwnd);
+                    }
+                }
+            }
+            return PreviewClick::None;
+        }
         let mut result = PreviewClick::None;
         for (i, c) in self.cards.iter().enumerate() {
             if x >= c.close_rect.left && x < c.close_rect.right && y >= c.close_rect.top && y < c.close_rect.bottom {
-                if (pressed_close.is_none() && pressed_card.is_none()) || pressed_close == Some(i) {
+                if pressed_close == Some(i) {
                     result = PreviewClick::Close(c.hwnd);
                 }
                 break;
             }
             if x >= c.card_rect.left && x < c.card_rect.right && y >= c.card_rect.top && y < c.card_rect.bottom {
-                if (pressed_card.is_none() && pressed_close.is_none()) || pressed_card == Some(i) {
+                if pressed_card == Some(i) {
                     result = PreviewClick::Activate(c.hwnd);
                 }
                 break;
@@ -583,6 +641,13 @@ impl WindowPreview {
             };
             sf.fill_rrect(&c.card_rect, 9.0 * s, card_bg);
             sf.stroke_rrect(&c.card_rect, 9.0 * s, if hov || prs { 1.4 } else { 1.0 }, if hov || prs { acc } else { bd });
+
+            // 目标左右边缘标明插入位置，多行网格按从左到右、从上到下排序。
+            if self.dragging && hov && !prs {
+                let r = c.card_rect;
+                let edge = if self.pressed_card.is_some_and(|from| from < i) { r.right } else { r.left };
+                sf.thick_line(edge as f32, (r.top + 6) as f32, edge as f32, (r.bottom - 6) as f32, 3.0 * s, acc);
+            }
 
             let trc = RECT {
                 left: c.card_rect.left + dp(8, self.dpi),
@@ -659,6 +724,11 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_MOUSELEAVE => {
             crate::app::with_app(hwnd, |app| app.preview_mouse_leave());
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            crate::app::with_app(hwnd, |app| app.window_preview.cancel_press());
+            let _ = InvalidateRect(hwnd, None, false);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -762,7 +832,7 @@ mod tests {
         let cl1 = preview.cards[1].close_rect;
         assert!(matches!(
             preview.on_lbutton_up((cl1.left + cl1.right) / 2, (cl1.top + cl1.bottom) / 2),
-            PreviewClick::None
+            PreviewClick::Move(1001, 1002)
         ));
 
         preview.on_lbutton_down(x0, y0);
@@ -774,6 +844,20 @@ mod tests {
         preview.on_lbutton_down(clx, cly);
         assert_eq!(preview.pressed_close, Some(0));
         assert!(matches!(preview.on_lbutton_up(clx, cly), PreviewClick::Close(1001)));
+
+        // 3. 拖到另一张卡片的关闭按钮只排序，返回原位、捕获丢失均不激活。
+        preview.on_lbutton_down(x0, y0);
+        preview.on_mouse_move(cl1.left + 1, cl1.top + 1);
+        assert!(matches!(preview.on_lbutton_up(cl1.left + 1, cl1.top + 1), PreviewClick::Move(1001, 1002)));
+        preview.on_lbutton_down(x0, y0);
+        preview.on_mouse_move(x0 + 20, y0);
+        assert!(matches!(preview.on_lbutton_up(x0, y0), PreviewClick::None));
+        preview.on_lbutton_down(x0, y0);
+        preview.cancel_press();
+        assert!(matches!(preview.on_lbutton_up(x0, y0), PreviewClick::None));
+        preview.on_lbutton_down(x0, y0);
+        preview.on_mouse_move(x0 + 1, y0);
+        assert!(matches!(preview.on_lbutton_up(x0 + 1, y0), PreviewClick::Activate(1001)));
 
         preview.destroy();
         assert!(!preview.visible);
