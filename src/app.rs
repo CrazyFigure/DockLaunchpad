@@ -186,7 +186,16 @@ const M_SHOW_DESKTOP: usize = 306;
 const M_OPEN_FILE_MANAGER: usize = 307;
 const M_OPEN_TERMINAL: usize = 308;
 const M_OPEN_BASE: usize = 310;
-const M_OPEN_LAST: usize = M_OPEN_BASE + 5;
+// “前往”按菜单顺序直接交给 Shell 分派，保留重定向目录、虚拟文件夹和设置协议。
+const GO_TARGETS: [&str; 6] = [
+    "shell:MyComputerFolder",
+    "shell:Desktop",
+    "shell:Downloads",
+    "shell:Personal",
+    "shell:RecycleBinFolder",
+    "ms-settings:",
+];
+const M_OPEN_LAST: usize = M_OPEN_BASE + GO_TARGETS.len() - 1;
 
 /// 首次取色等待窗口绘制，普通复查可用窗口自身颜色兜底，输入后的快速复查只看可见像素。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4882,7 +4891,7 @@ impl App {
                 }
             }
             M_OPEN_FILE_MANAGER => {
-                let _ = crate::win32::open_shell_path("open", "explorer.exe", Some("shell:MyComputerFolder"));
+                crate::win32::open_folder_window(GO_TARGETS[0]);
             }
             M_OPEN_TERMINAL => {
                 if !crate::win32::open_shell_path("open", "wt.exe", None) {
@@ -4890,15 +4899,8 @@ impl App {
                 }
             }
             M_OPEN_BASE..=M_OPEN_LAST => {
-                let shell = [
-                    "shell:MyComputerFolder",
-                    "shell:Desktop",
-                    "shell:Downloads",
-                    "shell:Personal",
-                    "shell:RecycleBinFolder",
-                    "ms-settings:",
-                ][(id - M_OPEN_BASE) % 6];
-                let _ = crate::win32::open_shell_path("open", "explorer.exe", Some(shell));
+                // 直接启动 explorer.exe 会绕过 Arke 等已注册的文件夹处理程序。
+                let _ = crate::win32::open_shell_path("open", GO_TARGETS[id - M_OPEN_BASE], None);
             }
             _ => {}
         }

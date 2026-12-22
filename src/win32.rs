@@ -503,7 +503,31 @@ pub fn restore_foreground_if_owned(popup: HWND, prev_fg: HWND) {
     }
 }
 
-/// 在资源管理器中打开路径（文件、目录、shell: 路径）。
+/// “此电脑”有独立的开窗命令，显式选用 Folder 类才能遵循默认文件管理器的开窗注册。
+pub fn open_folder_window(target: &str) {
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    allow_foreground_handoff();
+    let file = wide(target);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_CLASSNAME | SEE_MASK_FLAG_NO_UI,
+        lpClass: w!("Folder"),
+        lpVerb: w!("opennewwindow"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // 处理程序不支持单独开窗时，仍由系统按普通打开方式分派。
+    if unsafe { ShellExecuteExW(&mut info) }.is_err() {
+        let _ = open_shell_path("open", target, None);
+    }
+}
+
+/// 通过 Windows Shell 打开文件、目录、虚拟位置或协议。
 pub fn open_shell_path(verb: &str, file: &str, params: Option<&str>) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
