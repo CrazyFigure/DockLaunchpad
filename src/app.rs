@@ -2581,24 +2581,33 @@ impl App {
         }
     }
 
-    /// 判断当前是否处于 Dock 活跃交互或屏幕底部任务栏热区，避免此时触发后台托盘遮罩采样。
-    fn dock_busy_for_tray_reveal(&self) -> bool {
+    /// 只等待实际交互和可见动画结束。启动应用时所有屏幕都会收到弹跳请求，
+    /// 已收起的 Dock 会提前结束 tick，残留的动画进度可能直到下次显示才会推进。
+    fn dock_interacting_with_tray(&self) -> bool {
         if self.mouse_in_dock || self.edge_since.is_some() || self.window_preview.visible {
             return true;
         }
-        if self.frame_on && self.docks.iter().any(Dock::animating) {
-            return true;
-        }
-        if self.docks.iter().enumerate().any(|(index, d)| {
+        self.docks.iter().enumerate().any(|(index, d)| {
+            // 拖拽始终优先，隐藏窗口的悬停和动画状态不代表仍占用屏幕底部。
+            if d.drag.is_some() {
+                return true;
+            }
+            if !d.window_visible && !d.want_visible {
+                return false;
+            }
             // 智能模式下常驻且静止的 Dock 可以与采样共存。只等待临时唤出的 Dock 收起。
-            let temporarily_revealed = self.dock_state(index).1 && (d.window_visible || d.want_visible);
             d.mouse_in
                 || d.hover.is_some()
-                || d.drag.is_some()
                 || d.drop_settle
                 || d.bounce.is_some()
-                || temporarily_revealed
-        }) {
+                || (self.frame_on && d.animating())
+                || self.dock_state(index).1
+        })
+    }
+
+    /// 即使没有动画，也要保护底部热区，避免采样遮罩挡住鼠标。
+    fn dock_busy_for_tray_reveal(&self) -> bool {
+        if self.dock_interacting_with_tray() {
             return true;
         }
         let pt = cursor_pos();
@@ -3038,6 +3047,12 @@ impl App {
         }
         // 点击后应用通常会立刻把图标改回常态，补抓一次像素避免顶部栏停留在旧画面。
         self.force_tray_icon_refresh();
+    }
+
+    /// 开机时应用可能晚于顶部栏注册托盘。即使尚无主托盘按钮，也按低频间隔复查注册，
+    /// 直到找到固定项再由 refresh_tray 决定是否借用隐藏任务栏采样。
+    fn should_poll_tray(&self, popover_open: bool, taskbar_open: bool) -> bool {
+        popover_open || taskbar_open || self.tray_urgent_pending || !self.config.topbar.pinned_tray_keys.is_empty()
     }
 
     /// 顶部栏是否存在需要定期同步图标内容的主托盘固定项。
@@ -4044,12 +4059,11 @@ impl App {
                 }
             }
             // 同步固定和收纳图标的注册数据，任务栏实际可见时同时更新像素。
-            let tracks_visible_icons = popover_open || self.tracks_pinned_tray_notifications();
             let tracks_pinned = self.tracks_pinned_tray_notifications();
             let interval = self.effective_tray_refresh_interval(tracks_pinned, taskbar_open);
             let due = self.last_tray_refresh.is_none_or(|last| last.elapsed() >= interval);
             let can_reveal = taskbar_open || !self.dock_busy_for_tray_reveal();
-            let ready_regular = (tracks_visible_icons || taskbar_open || self.tray_urgent_pending)
+            let ready_regular = self.should_poll_tray(popover_open, taskbar_open)
                 && due
                 && crate::topbar::tray_popup::input_idle_for(TRAY_CAPTURE_IDLE_MS);
             if ready_regular && !foreground_has_menu() && can_reveal {
@@ -8437,9 +8451,9 @@ pub(crate) mod tests {
         assert_eq!(classify_drop_path("C:\\Demo\\idea64.exe"), DropPathKind::App);
     }
 
-    #[test]
-    fn collects_only_uncaptured_pinned_overflow_items_once() {
-        let mk_item = |key: &str, uia: &str, overflow: bool| TrayItem {
+    /// 构造可在主托盘与折叠区之间迁移的注册项。
+    fn test_tray_item(key: &str, uia: &str, overflow: bool) -> TrayItem {
+        TrayItem {
             key: key.into(),
             name: key.into(),
             native_tip: None,
@@ -8452,12 +8466,16 @@ pub(crate) mod tests {
             app_icon_key: None,
             owner_pid: None,
             app_hwnds: Vec::new(), callback_hwnd: None, callback_uid: None, owner_pids: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn collects_only_uncaptured_pinned_overflow_items_once() {
         let items = vec![
-            mk_item("tray:qq", "tray:qq", true),
-            mk_item("tray:pixpin", "tray:pixpin", true),
-            mk_item("tray:weixin", "tray:weixin", false),
-            mk_item("tray:unpinned", "tray:unpinned", true),
+            test_tray_item("tray:qq", "tray:qq", true),
+            test_tray_item("tray:pixpin", "tray:pixpin", true),
+            test_tray_item("tray:weixin", "tray:weixin", false),
+            test_tray_item("tray:unpinned", "tray:unpinned", true),
         ];
         let pinned = vec![
             "tray:qq".to_string(),
@@ -9098,6 +9116,65 @@ pub(crate) mod tests {
         app.docks[0].entries.apps[1].windows.clear();
         app.sync_open_window_preview();
         assert!(!app.window_preview.visible);
+    }
+
+    /// 应用启动时 Dock 可能先于弹跳结束收起，隐藏后的残留动画不能阻断后续托盘采样。
+    #[test]
+    fn hidden_dock_bounce_does_not_block_tray_refresh() {
+        with_test_dock(|app| {
+            app.config.dock.hide_mode = "always".into();
+            app.docks[0].window_visible = true;
+            app.docks[0].want_visible = true;
+            app.docks[0].show_t = 1.0;
+            app.docks[0].trigger_bounce(0);
+            assert!(app.dock_interacting_with_tray());
+            app.docks[0].want_visible = false;
+            for _ in 0..12 {
+                app.docks[0].tick(16.0, &app.config.dock, &app.config.appearance, 0);
+            }
+            assert!(!app.docks[0].window_visible);
+            assert!(!app.dock_interacting_with_tray());
+            app.docks[0].want_visible = true;
+            assert!(app.dock_interacting_with_tray());
+        });
+    }
+
+    /// 隐藏任务栏且开机首轮注册为空时，保留发现晚启动应用的机会，避免空转抓图。
+    #[test]
+    fn delayed_tray_registration_keeps_polling_without_revealing_taskbar() {
+        with_test_dock(|app| {
+            app.config.topbar.pinned_tray_keys.clear();
+            assert!(!app.should_poll_tray(false, false));
+            assert!(app.should_poll_tray(true, false));
+            assert!(app.should_poll_tray(false, true));
+            let key = "tray:1";
+            app.config.topbar.pinned_tray_keys.push(key.into());
+            let mut bar = TopBar::new(std::ptr::null_mut(), app.docks[0].monitor, &app.config.topbar, &app.config.appearance).unwrap();
+            bar.pinned.clone_from(&app.config.topbar.pinned_tray_keys);
+            app.topbars.push(bar);
+            assert!(app.should_poll_tray(false, false));
+            assert!(!app.tracks_pinned_tray_notifications());
+            assert_eq!(app.effective_tray_refresh_interval(false, false), Duration::from_secs(6));
+
+            // 模拟晚到的注册快照及连接、断开两次实时更新，校验顶部栏实际选用的像素。
+            app.topbars[0].tray_items.push(test_tray_item(key, key, false));
+            assert!(app.tracks_pinned_tray_notifications());
+            let icon = |color: [u8; 4]| crate::ui::IconPixels {
+                w: 32, h: 32, px: Arc::new(color.repeat(32 * 32)),
+            };
+            let offline = icon([80, 80, 80, 255]);
+            let online = icon([30, 200, 60, 255]);
+            assert!(app.tray_icons.insert_if_changed(key, offline.clone(), 1));
+            assert!(app.has_uncaptured_pinned_live());
+            for (generation, pixels) in [(2, online), (3, offline)] {
+                assert!(app.tray_icons.insert_live_if_changed(key, pixels.clone(), generation));
+                assert!(!app.has_uncaptured_pinned_live());
+                let item = &app.topbars[0].tray_items[0];
+                let shown = tray_mirror::shelf_icon_pixels(item, &app.icons, &app.tray_icons).unwrap();
+                assert_eq!(shown.px, pixels.px);
+            }
+            app.topbars.pop().unwrap().destroy();
+        });
     }
 
     #[test]
