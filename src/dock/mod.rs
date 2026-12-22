@@ -178,13 +178,11 @@ pub struct Dock {
     hide_mode: String,
 }
 
-static CLASSES_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// 使用 Once 确保并发创建 Dock 窗口时等待窗口类注册完成。
+static CLASSES_REGISTERED: std::sync::Once = std::sync::Once::new();
 
 fn register_classes(hinst: windows::Win32::Foundation::HINSTANCE) {
-    if CLASSES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
+    CLASSES_REGISTERED.call_once(|| unsafe {
         let hCursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
         let overlay = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -206,7 +204,7 @@ fn register_classes(hinst: windows::Win32::Foundation::HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&trigger);
-    }
+    });
 }
 
 /// 常驻 Dock 与同屏顶栏成对显示，其他屏仍可跟随最大化窗口取色。

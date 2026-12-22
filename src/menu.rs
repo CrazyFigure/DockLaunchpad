@@ -3,7 +3,7 @@
 //! 特点：自适应深浅磨砂圆角卡片、宽松行高（34dp）、强调色/危险色悬停胶囊、
 //! 键盘上下/回车/Esc 支持、工作区边界自动翻转，以及关闭即释放 DIB 缓冲。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -23,7 +23,8 @@ use crate::win32::{dp, get_x_lparam, get_y_lparam, wide_static};
 
 pub const CLASS_MENU: &str = "DockLaunchpadContextMenu";
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+// 使用 Once 确保并发创建自绘菜单窗口时等待窗口类注册完成。
+static REGISTERED: Once = Once::new();
 
 /// Windows 自带的 Segoe MDL2 Assets 线框符号，按动作命名，避免依赖菜单文案。
 pub mod icon {
@@ -177,10 +178,7 @@ impl Default for ContextMenu {
 }
 
 fn ensure_class() {
-    if REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
+    REGISTERED.call_once(|| unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(menu_proc),
@@ -190,7 +188,7 @@ fn ensure_class() {
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
-    }
+    });
 }
 
 /// 黑白对比度相等时的相对亮度约为 0.179。

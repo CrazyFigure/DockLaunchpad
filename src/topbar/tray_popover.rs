@@ -3,7 +3,7 @@
 //! 关闭即释放 DIB 缓冲。
 
 use std::cmp;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -289,23 +289,22 @@ pub struct Popover {
     pub sb_drag: Option<(f32, f32)>,
 }
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+// 使用 Once 确保并发创建托盘收纳浮层时等待窗口类注册完成。
+static REGISTERED: Once = Once::new();
 
 impl Popover {
     pub fn new(app_ptr: *mut crate::app::App, dpi: u32) -> Result<Popover, String> {
-        if !REGISTERED.swap(true, Ordering::SeqCst) {
-            unsafe {
-                let wc = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    lpfnWndProc: Some(popover_proc),
-                    hInstance: crate::win32::hinstance(),
-                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                    lpszClassName: wide_static(CLASS_POPOVER),
-                    ..Default::default()
-                };
-                let _ = RegisterClassExW(&wc);
-            }
-        }
+        REGISTERED.call_once(|| unsafe {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(popover_proc),
+                hInstance: crate::win32::hinstance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: wide_static(CLASS_POPOVER),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        });
         unsafe {
             // 使用非激活悬浮窗样式，避免打开收纳格时抢走前台窗口焦点
             let hwnd = CreateWindowExW(

@@ -62,13 +62,11 @@ pub enum ColorMode {
     Fused,
 }
 
-static CLASSES_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// 使用 Once 确保并发创建顶部栏窗口时等待窗口类注册完成。
+static CLASSES_REGISTERED: std::sync::Once = std::sync::Once::new();
 
 fn register_classes(hinst: windows::Win32::Foundation::HINSTANCE) {
-    if CLASSES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
+    CLASSES_REGISTERED.call_once(|| unsafe {
         // 使用空背景画刷，避免窗口重绘或激活切换时系统先刷出黑底闪烁
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -80,7 +78,7 @@ fn register_classes(hinst: windows::Win32::Foundation::HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
-    }
+    });
 }
 
 #[derive(Clone, Debug)]

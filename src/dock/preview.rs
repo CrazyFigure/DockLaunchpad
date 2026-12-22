@@ -3,7 +3,7 @@
 //! 使用非分层 `WS_POPUP` 窗口配合 Win11 原生圆角与深浅模式适配；
 //! 隐藏或关闭时立即注销全部缩略图句柄并释放 DIB 缓冲。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -30,7 +30,8 @@ use crate::win32::{dp, get_x_lparam, get_y_lparam, wide_static, MonitorInfo};
 
 pub const CLASS_PREVIEW: &str = "DockLaunchpadDockPreview";
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+// 使用 Once 确保并发创建预览浮窗时等待窗口类注册完成。
+static REGISTERED: Once = Once::new();
 
 // 布局与拖动间隙容差共用同一逻辑像素值。
 const CARD_GAP: i32 = 8;
@@ -172,10 +173,7 @@ impl Default for WindowPreview {
 }
 
 fn ensure_class() {
-    if REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
+    REGISTERED.call_once(|| unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -186,7 +184,7 @@ fn ensure_class() {
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
-    }
+    });
 }
 
 impl WindowPreview {
