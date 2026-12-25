@@ -1570,7 +1570,7 @@ mod tests {
         let mut ctx = render::RenderCtx {
             cfg: &cfg, appearance: &appearance, icons: &icons, worker: &worker,
             text_scratch: &mut DibTarget::default(), tooltip_font: dock.tooltip_font,
-            trash_full: false, suppress_tooltip: false,
+            trash_full: false, suppress_tooltip: false, alert_windows: &Default::default(),
         };
         let mut timings = Vec::new();
         let buffer = dock.target.ptr;

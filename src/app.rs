@@ -1156,6 +1156,10 @@ pub struct App {
     tray_force_capture: bool,
     /// 最近一次事件驱动强制图标刷新的时间（借用任务栏需要限频）。
     last_forced_tray_refresh: Option<Instant>,
+    /// 系统任务栏闪烁按窗口独立记录，进程号用于防止句柄复用。
+    shell_alerts: HashMap<isize, u32>,
+    /// 仅缓存影响 Dock 运行点的窗口，托盘状态仍由图标缓存管理。
+    dock_alert_windows: HashSet<isize>,
     /// 等待验证的图标更新，按注册项保留原生控件身份和事件时间。
     pending_evaluate: HashMap<String, (Vec<i32>, Instant)>,
     /// 应用进入前台后等待图标稳定再学习常态基线的键（值为标记时刻）。
@@ -1360,6 +1364,8 @@ pub fn run(launch: StartupLaunch) -> i32 {
         tray_urgent_pending: false,
         tray_force_capture: false,
         last_forced_tray_refresh: None,
+        shell_alerts: HashMap::new(),
+        dock_alert_windows: HashSet::new(),
         pending_evaluate: HashMap::new(),
         pending_learn: HashMap::new(),
         last_attention_log: None,
@@ -2885,33 +2891,58 @@ impl App {
         )
     }
 
-    /// 接收系统 Shell Hook 通知（HSHELL_FLASH）：该应用的窗口正在任务栏上闪烁。
-    /// 只点亮归属该进程且已固定的托盘图标，不再触发任何采样。
+    /// Windows 只要求关注某个窗口。即使没有固定托盘图标，也只改变该窗口的 Dock 运行点。
     fn on_shell_hook(&mut self, event: usize, lparam: isize) {
-        if event != HSHELL_FLASH_CODE
-            || lparam == 0
-            || self.snap.fullscreen
-            || !self.topbar_visible
-            || !self.config.topbar.tray_attention
-        {
+        if event != HSHELL_FLASH_CODE || lparam == 0 || self.snap.fullscreen || !self.config.dock.show_running_dot {
             return;
         }
         let hwnd = HWND(lparam as *mut _);
         let pid = taskbar::window_pid(hwnd);
-        if pid == 0 || pid == std::process::id() {
+        if pid == 0 || pid == std::process::id() || hwnd == unsafe { GetForegroundWindow() } {
             return;
         }
-        // 只点亮精确命中的实例：按 exe 广播会让同名多开实例一起起闪。
-        let mut raised = false;
-        for key in self.seen_instance_keys(pid, Some(hwnd.0 as isize)) {
-            if self.tray_icons.raise_attention(&key, Some(pid), AttentionReason::ShellHook) == Outcome::Raised {
-                self.note_attention_change("HSHELL_FLASH", Some(&key));
-                raised = true;
+        self.note_window_flash(lparam, pid);
+    }
+
+    /// 重复闪烁合并为一个待查看窗口，不向托盘状态机发送事件。
+    fn note_window_flash(&mut self, hwnd: isize, pid: u32) {
+        if self.shell_alerts.insert(hwnd, pid) != Some(pid) {
+            self.sync_dock_alerts();
+        }
+    }
+
+    /// 只清除已看到的窗口，保留同进程其他窗口及尚未恢复的托盘提醒。
+    fn acknowledge_window_flash(&mut self, hwnd: isize, pid: u32) {
+        if self.shell_alerts.get(&hwnd) == Some(&pid) {
+            self.shell_alerts.remove(&hwnd);
+            self.sync_dock_alerts();
+        }
+    }
+
+    /// 合并独立来源。优先使用托盘已绑定的窗口，多图标应用无绑定时按进程匹配，避免同名多开串台。
+    fn sync_dock_alerts(&mut self) {
+        let mut windows: HashSet<_> = self.shell_alerts.keys().copied().collect();
+        if let Some(bar) = self.topbars.first().filter(|_| self.tray_icons.has_active_flashes()) {
+            for item in &bar.tray_items {
+                let Some(key) = item.registration.and(item.uia_key.as_deref()) else { continue };
+                if !bar.pinned.contains(&item.key) || !self.tray_icons.is_flashing(key) {
+                    continue;
+                }
+                windows.extend(item.app_hwnds.iter().copied());
+                if item.app_hwnds.is_empty() {
+                    if let Some(pid) = item.owner_pid {
+                        windows.extend(self.snap.windows.iter().filter(|w| w.pid == pid).map(|w| w.hwnd.0 as isize));
+                    }
+                }
             }
         }
-        if raised {
-            self.schedule_tray_flash();
-            self.repaint_tray_frames();
+        // 仅在最终颜色可能变化时唤醒 Dock，托盘闪烁的明暗相位不重复驱动动画。
+        if windows != self.dock_alert_windows {
+            self.dock_alert_windows = windows;
+            for dock in &mut self.docks {
+                dock.dirty = true;
+            }
+            self.ensure_frame();
         }
     }
 
@@ -2963,6 +2994,9 @@ impl App {
     ///
     /// 读完消息后应用往往只换图标位图、不改提示文字，因此这里必须主动重抓一次像素。
     fn note_app_seen(&mut self, pid: u32, hwnd: Option<isize>, attention_on: bool, cause: &str) {
+        if let Some(hwnd) = hwnd {
+            self.acknowledge_window_flash(hwnd, pid);
+        }
         if attention_on && self.acknowledge_foreground_process(pid, hwnd) {
             self.note_attention_change(cause, None);
             self.schedule_tray_flash();
@@ -3015,6 +3049,10 @@ impl App {
             self.tray_icons.clear_flashes();
             self.pending_evaluate.clear();
         }
+        if !self.config.dock.show_running_dot {
+            self.shell_alerts.clear();
+        }
+        self.sync_dock_alerts();
     }
 
     /// 记录提醒状态变化（60 秒内只写一条，避免高频事件刷屏）。
@@ -3074,7 +3112,7 @@ impl App {
     }
 
     /// 按共用相位安排下一次重绘，仅剩常亮红点时停止动画定时器。
-    fn schedule_tray_flash(&self) -> bool {
+    fn schedule_tray_flash(&mut self) -> bool {
         let (next, changed) = self.tray_icons.advance_flash_frames();
         unsafe {
             match next {
@@ -3092,8 +3130,9 @@ impl App {
         next.is_some()
     }
 
-    /// 闪烁帧变化只需重绘顶部栏，应用列表与布局沿用现有快照。
-    fn repaint_tray_frames(&self) {
+    /// 同步托盘提醒影响的运行点，顶部栏沿用现有布局。
+    fn repaint_tray_frames(&mut self) {
+        self.sync_dock_alerts();
         for bar in &self.topbars {
             if !bar.pinned.is_empty() {
                 invalidate(bar.hwnd);
@@ -3237,6 +3276,12 @@ impl App {
         if let Some(s) = &self.settings {
             s.invalidate();
         }
+        // 窗口关闭、隐藏到托盘或句柄易主时丢弃旧提醒，最小化窗口仍保留。
+        self.shell_alerts.retain(|&handle, pid| {
+            let hwnd = HWND(handle as *mut _);
+            taskbar::window_pid(hwnd) == *pid && unsafe { IsWindowVisible(hwnd).as_bool() }
+        });
+        self.sync_dock_alerts();
         self.sync_promoted_tray_items();
         self.refresh_tray_tip();
         self.sync_overlay_hooks();
@@ -3853,6 +3898,7 @@ impl App {
             tooltip_font: font,
             trash_full: trash,
             suppress_tooltip,
+            alert_windows: &self.dock_alert_windows,
         };
         render(dock, &mut ctx);
     }
@@ -4689,6 +4735,7 @@ impl App {
         if self.snap.foreground != prev_fg && self.snap.foreground != 0 {
             let fg_pid = taskbar::window_pid(HWND(self.snap.foreground as *mut _));
             if fg_pid != 0 {
+                self.acknowledge_window_flash(self.snap.foreground, fg_pid);
                 let fg_hwnd = Some(self.snap.foreground);
                 let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
                 let mut stopped = false;
@@ -8755,6 +8802,8 @@ pub(crate) mod tests {
             tray_urgent_pending: false,
             tray_force_capture: false,
             last_forced_tray_refresh: None,
+            shell_alerts: HashMap::new(),
+            dock_alert_windows: HashSet::new(),
             pending_evaluate: HashMap::new(),
             pending_learn: HashMap::new(),
             last_attention_log: None,
@@ -9138,6 +9187,98 @@ pub(crate) mod tests {
             assert!(!app.dock_interacting_with_tray());
             app.docks[0].want_visible = true;
             assert!(app.dock_interacting_with_tray());
+        });
+    }
+
+    /// 直接检查 Windows 分层窗口位图，保证运行点能在提醒解除后恢复原色。
+    #[test]
+    fn dock_alerts_recolor_the_existing_running_dot() {
+        with_test_dock(|app| {
+            app.docks[0].set_want_visible(true);
+            app.docks[0].show_t = 1.0;
+            let hwnd = app.docks[0].entries.apps[1].windows[0].0;
+            let read_dot = |app: &mut App| {
+                app.render_dock(0);
+                let dock = &app.docks[0];
+                let x = dock.slot_x(1) as i32;
+                let y = (dock.capsule_rect().bottom as f32 - 4.5 * dock.dpi_scale()) as i32;
+                let target = &dock.target;
+                assert!(!target.ptr.is_null() && (0..target.w).contains(&x) && (0..target.h).contains(&y));
+                unsafe { *target.ptr.cast::<u32>().add((y * target.w + x) as usize) }
+            };
+            let normal = read_dot(app);
+            app.note_window_flash(hwnd, std::process::id());
+            let red = read_dot(app);
+            assert_ne!(red, normal);
+            assert!((red >> 16) & 255 > 230 && (red >> 8) & 255 < 90 && red & 255 < 90);
+            app.acknowledge_window_flash(hwnd, std::process::id());
+            assert_eq!(read_dot(app), normal);
+        });
+    }
+
+    /// 无托盘时也接受窗口闪烁。同组窗口逐个查看，错误进程不能代为清除。
+    #[test]
+    fn dock_alerts_track_individual_windows_without_a_tray_icon() {
+        with_test_dock(|app| {
+            app.topbar_visible = false;
+            app.docks[0].dirty = false;
+            app.note_window_flash(71, 7);
+            app.note_window_flash(72, 7);
+            assert!(app.docks[0].dirty && app.frame_on);
+            assert!(!app.tray_icons.has_active_flashes());
+            app.acknowledge_window_flash(71, 8);
+            assert_eq!(app.dock_alert_windows, HashSet::from([71, 72]));
+            app.acknowledge_window_flash(71, 7);
+            assert_eq!(app.dock_alert_windows, HashSet::from([72]));
+            app.acknowledge_window_flash(72, 7);
+            assert!(app.dock_alert_windows.is_empty());
+        });
+    }
+
+    /// 从真实图标判定入口验证两端联动，并覆盖两种提醒先后消失的交叉顺序。
+    #[test]
+    fn dock_alerts_combine_tray_and_window_sources_independently() {
+        with_test_dock(|app| {
+            let key = "tray:1";
+            let mut bar = TopBar::new(std::ptr::null_mut(), app.docks[0].monitor, &app.config.topbar, &app.config.appearance).unwrap();
+            let mut item = test_tray_item(key, key, false);
+            item.owner_pid = Some(7);
+            item.app_hwnds = vec![71];
+            bar.tray_items.push(item);
+            bar.pinned.push(key.into());
+            app.topbars.push(bar);
+            app.topbar_visible = true;
+            app.config.topbar.tray_attention = true;
+            app.note_window_flash(71, 7);
+            assert!(app.tray_icons.attention_visual(key).is_none());
+            let icon = |color: [u8; 4]| crate::ui::IconPixels {
+                w: 32, h: 32, px: Arc::new(color.repeat(32 * 32)),
+            };
+            let normal = icon([30, 175, 65, 255]);
+            let alert = icon([200, 40, 40, 255]);
+            app.tray_icons.insert_live_if_changed(key, normal.clone(), 1);
+            app.tray_icons.insert_live_if_changed(key, normal.clone(), 2);
+            assert!(app.tray_icons.learn_baseline(key));
+            let samples = HashMap::from([(key.to_string(), vec![42])]);
+            app.pending_evaluate.insert(key.into(), (vec![42], Instant::now()));
+            for generation in [3, 4] {
+                app.tray_icons.insert_live_if_changed(key, alert.clone(), generation);
+                app.settle_icon_states(generation, Instant::now(), &samples);
+                assert_eq!(app.tray_icons.is_flashing(key), generation == 4);
+            }
+            // 先清窗口，托盘仍维持底部红点。
+            app.acknowledge_window_flash(71, 7);
+            assert_eq!(app.dock_alert_windows, HashSet::from([71]));
+            assert!(app.tray_icons.is_flashing(key));
+            // 再叠加窗口提醒，托盘恢复时底部仍亮到查看窗口。
+            app.note_window_flash(71, 7);
+            app.tray_icons.insert_live_if_changed(key, normal, 5);
+            app.settle_icon_states(5, Instant::now(), &samples);
+            assert!(!app.tray_icons.is_flashing(key));
+            assert_eq!(app.dock_alert_windows, HashSet::from([71]));
+            app.acknowledge_window_flash(71, 7);
+            assert!(app.dock_alert_windows.is_empty());
+            app.topbars.pop().unwrap().destroy();
         });
     }
 

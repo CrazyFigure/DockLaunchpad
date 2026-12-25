@@ -3206,7 +3206,7 @@ impl TrayIconCache {
             .note_event(key, owner_pid, Instant::now())
     }
 
-    /// 由外部事件直接进入提醒态（系统外壳报告该应用窗口正在闪烁）。
+    /// 由已确认的图标变化进入托盘提醒态。
     pub fn raise_attention(&self, key: &str, owner_pid: Option<u32>, reason: crate::attention::AttentionReason) -> crate::attention::Outcome {
         self.attention
             .lock()

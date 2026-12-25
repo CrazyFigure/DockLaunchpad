@@ -26,6 +26,8 @@ pub struct RenderCtx<'a> {
     pub tooltip_font: HFONT,
     pub trash_full: bool,
     pub suppress_tooltip: bool,
+    /// 两种提醒合并后的窗口集合，渲染时无需访问系统或锁定托盘缓存。
+    pub alert_windows: &'a std::collections::HashSet<isize>,
 }
 
 /// 回收站高清系统图标（256px JUMBO 归一化到 128px 并缓存）。
@@ -343,7 +345,15 @@ pub fn render(dock: &mut Dock, ctx: &mut RenderCtx) {
         // 精致 macOS 运行指示点（浅色底深灰点，深色底纯白点）
         if ctx.cfg.show_running_dot && dock.entry_is_running(i) {
             let dy = cap_f.bottom as f32 - (4.5 * s_dpi);
-            let dot_col = if dark { (1.0, 1.0, 1.0, 0.94 * fg_alpha) } else { (0.14, 0.14, 0.16, 0.88 * fg_alpha) };
+            // 同组任一窗口待查看即使用顶部托盘的提醒红色，沿用运行点的大小和显隐动画。
+            let alert = dock.entries.apps[i].windows.iter().any(|(hwnd, _)| ctx.alert_windows.contains(hwnd));
+            let dot_col = if alert {
+                (1.0, 0.231, 0.188, 0.98 * fg_alpha)
+            } else if dark {
+                (1.0, 1.0, 1.0, 0.94 * fg_alpha)
+            } else {
+                (0.14, 0.14, 0.16, 0.88 * fg_alpha)
+            };
             sf.fill_circle(cx, dy, (2.1 * s_dpi).max(1.8), dot_col);
         }
         // 拖拽悬停在回收站上的柔和红环反馈
