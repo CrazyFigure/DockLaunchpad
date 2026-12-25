@@ -8,7 +8,7 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW;
 
-// 工作队列和历史状态均有上限，防止动画帧持续积压。资源最多约 8 MiB。
+// 工作队列和历史状态均有上限，防止动画帧持续积压。大小图资源最多约 9 MiB。
 const HISTORY: usize = 96;
 const GROUPS: usize = 12;
 const RESOURCE_SIZE: i32 = 96;
@@ -25,6 +25,7 @@ struct Request {
     exe: String,
     pid: u32,
     frame: IconPixels,
+    capture: Option<IconPixels>,
     padded: bool,
     app: Option<IconPixels>,
     window: Option<IconPixels>,
@@ -58,6 +59,7 @@ impl DisplayCache {
         padded: bool,
         app: Option<IconPixels>,
         window: Option<IconPixels>,
+        capture: Option<IconPixels>,
     ) -> Option<IconPixels> {
         if target == 0 {
             return None;
@@ -79,6 +81,7 @@ impl DisplayCache {
                 && r.pid == pid
                 && r.exe == exe
                 && r.padded == padded
+                && r.capture.is_some() == capture.is_some()
                 && same_source(&app, &r.app)
                 && same_source(&window, &r.window)
                 && same(&frame, &r.frame)
@@ -95,9 +98,13 @@ impl DisplayCache {
                     .spawn(move || {
                         let mut resources = Resources::default();
                         for request in rx {
-                            let result = resources.resolve(&request);
+                            let (result, verified) = match resources.match_small(&request) {
+                                SmallMatch::Unique(icon) => (Some(icon), true),
+                                SmallMatch::Missing => (resources.resolve(&request), false),
+                                SmallMatch::Ambiguous => continue,
+                            };
                             let mut entries = results.lock().unwrap_or_else(|e| e.into_inner());
-                            if publish(&mut entries, &request, result) {
+                            if publish(&mut entries, &request, result, verified) {
                                 unsafe {
                                     let _ = PostMessageW(
                                         HWND(target as *mut _),
@@ -118,6 +125,7 @@ impl DisplayCache {
             exe: exe.into(),
             pid,
             frame,
+            capture,
             padded,
             app,
             window,
@@ -139,13 +147,17 @@ fn publish(
     entries: &mut VecDeque<Entry>,
     request: &Arc<Request>,
     result: Option<IconPixels>,
+    verified: bool,
 ) -> bool {
     let Some(icon) = result else { return false };
-    if entries.iter().any(|e| {
-        e.request.key == request.key
-            && e.result.as_ref().is_some_and(|prev| same(prev, &icon))
-            && !same(&e.request.frame, &request.frame)
-    }) {
+    // 通过同组原生小图逐像素核对后，允许快照和不同背景上的实时帧共用高清图。
+    if !verified
+        && entries.iter().any(|e| {
+            e.request.key == request.key
+                && e.result.as_ref().is_some_and(|prev| same(prev, &icon))
+                && !same(&e.request.frame, &request.frame)
+        })
+    {
         return false;
     }
     let Some(entry) = entries
@@ -159,12 +171,23 @@ fn publish(
 }
 
 #[derive(Default)]
-struct Resources(VecDeque<(String, u32, Vec<IconPixels>)>);
+struct Resources(VecDeque<(String, u32, Vec<Group>)>);
+
+/// 每个索引独立绑定大图与小图，不跨 DLL、索引或状态配对。
+struct Group {
+    high: IconPixels,
+    small: Vec<IconPixels>,
+}
+
+/// 多组共用小图时不能再用近似匹配猜测当前状态。
+enum SmallMatch {
+    Missing,
+    Unique(IconPixels),
+    Ambiguous,
+}
 
 impl Resources {
-    /// 仅检查该应用拥有的资源。多种状态同时符合时放弃替换。
-    fn resolve(&mut self, r: &Request) -> Option<IconPixels> {
-        let low = &r.frame;
+    fn groups(&mut self, r: &Request) -> Option<&[Group]> {
         let pid = r.pid;
         let index = self
             .0
@@ -179,10 +202,40 @@ impl Resources {
             (r.exe.clone(), pid, extract(&r.exe, pid))
         };
         self.0.push_back(group);
-        let candidates = &self.0.back()?.2;
+        Some(&self.0.back()?.2)
+    }
+
+    /// Explorer 常用独立绘制的小图。核对原生尺寸，避免把高清图缩小后误判为不同图案。
+    fn match_small(&mut self, r: &Request) -> SmallMatch {
+        let mut result = None;
+        let Some(groups) = self.groups(r) else {
+            return SmallMatch::Missing;
+        };
+        for group in groups {
+            if group.high.w <= r.frame.w || group.high.h <= r.frame.h {
+                continue;
+            }
+            if group.small.iter().any(|small| match &r.capture {
+                Some(raw) => matches_capture(raw, small),
+                None => same(&r.frame, &fit_tray_icon(small.clone())),
+            }) {
+                if result.as_ref().is_some_and(|prev| !same(prev, &group.high)) {
+                    return SmallMatch::Ambiguous;
+                }
+                result = Some(group.high.clone());
+            }
+        }
+        result.map_or(SmallMatch::Missing, SmallMatch::Unique)
+    }
+
+    /// 仅检查该应用拥有的资源。多种状态同时符合时放弃替换。
+    fn resolve(&mut self, r: &Request) -> Option<IconPixels> {
+        let low = &r.frame;
+        let candidates = self.groups(r)?;
         // 同一资源组不同索引可能代表仅差一个小角标的状态。多个匹配时保留原帧。
         let mut matched = None;
-        for icon in candidates {
+        for group in candidates {
+            let icon = &group.high;
             if matches_frame(low, icon, r.padded) {
                 if matched.is_some_and(|prev| !same(prev, icon)) {
                     return None;
@@ -239,7 +292,7 @@ fn modules(exe: &str, pid: u32) -> Vec<String> {
 }
 
 /// 按图标组提取多个状态。所有返回的 HICON 均由转换函数接管并销毁。
-fn extract(exe: &str, pid: u32) -> Vec<IconPixels> {
+fn extract(exe: &str, pid: u32) -> Vec<Group> {
     let mut icons = Vec::new();
     if !Path::new(exe).is_absolute() || exe.starts_with(r"\\") {
         return icons;
@@ -263,9 +316,38 @@ fn extract(exe: &str, pid: u32) -> Vec<IconPixels> {
                 0,
             );
         }
-        for handle in handles.into_iter().filter(|h| !h.is_invalid()) {
+        for (index, handle) in handles
+            .into_iter()
+            .enumerate()
+            .filter(|(_, h)| !h.is_invalid())
+        {
             if let Some(icon) = crate::dock::icons::hicon_to_pixels(handle, RESOURCE_SIZE as u32) {
-                icons.push(fit_tray_icon(icon));
+                // 按原始索引提取，某组缺图时不能让后面的组错位。
+                let small = [16, 32]
+                    .into_iter()
+                    .filter_map(|size| {
+                        let mut one = [HICON::default()];
+                        unsafe {
+                            PrivateExtractIconsW(
+                                &file,
+                                index as i32,
+                                size,
+                                size,
+                                Some(&mut one),
+                                None,
+                                0,
+                            );
+                        }
+                        if one[0].is_invalid() {
+                            return None;
+                        }
+                        crate::dock::icons::hicon_to_pixels(one[0], size as u32)
+                    })
+                    .collect();
+                icons.push(Group {
+                    high: fit_tray_icon(icon),
+                    small,
+                });
             }
         }
         if icons.len() == GROUPS {
@@ -273,6 +355,52 @@ fn extract(exe: &str, pid: u32) -> Vec<IconPixels> {
         }
     }
     icons
+}
+
+/// 在抠图前按 Explorer 的双线性缩放和背景合成方式逐像素核对。
+/// 高 DPI 下控件坐标取整可能偏一像素，采样外圈恰好允许各方向平移一格。
+fn matches_capture(raw: &IconPixels, small: &IconPixels) -> bool {
+    let stride = raw.w as usize;
+    let size = stride - 2;
+    let Some((b, g, r, _)) =
+        crate::dock::icons::sample_perimeter_background(&raw.px, stride, stride)
+    else {
+        return false;
+    };
+    let bg = [b, g, r];
+    let Some(scaled) = normalize_square(small, size as u32) else {
+        return false;
+    };
+    for (dx, dy) in [
+        (1, 1),
+        (2, 1),
+        (0, 1),
+        (1, 0),
+        (1, 2),
+        (0, 0),
+        (2, 0),
+        (0, 2),
+        (2, 2),
+    ] {
+        let mut sum = 0usize;
+        let valid = scaled.px.chunks_exact(4).enumerate().all(|(i, p)| {
+            let j = ((i / size + dy) * stride + i % size + dx) * 4;
+            for c in 0..3 {
+                let expected = p[c] as u16 + ((255 - p[3] as u16) * bg[c] as u16 + 127) / 255;
+                let diff = expected.abs_diff(raw.px[j + c] as u16);
+                // 只允许背景噪声与预乘舍入误差，单点超限即拒绝，避免吞掉小角标。
+                if diff > 10 {
+                    return false;
+                }
+                sum += diff as usize;
+            }
+            true
+        });
+        if valid && sum <= size * size * 3 * 3 {
+            return true;
+        }
+    }
+    false
 }
 
 /// 将高清资源缩回当前采样分辨率后比较预乘颜色和透明度，保留局部角标差异。
@@ -379,10 +507,59 @@ mod tests {
             exe: "test".into(),
             pid: 1,
             frame,
+            capture: None,
             padded: false,
             app: None,
             window: None,
         })
+    }
+
+    #[test]
+    fn small_variant_tracks_snapshot_and_live_background_but_rejects_badges() {
+        // 小尺寸单独绘制，高清版本缩小后无法逐点相等。
+        let mut small = solid(16, [0; 4]);
+        for y in 2..14 {
+            for x in 2..14 {
+                let i = (y * 16 + x) * 4;
+                Arc::make_mut(&mut small.px)[i..i + 4].copy_from_slice(&[80, 60, 30, 128]);
+            }
+        }
+        let high = solid(96, [160, 120, 60, 255]);
+        let mut resources = Resources::default();
+        resources.0.push_back((
+            "test".into(),
+            1,
+            vec![Group {
+                high: high.clone(),
+                small: vec![small.clone()],
+            }],
+        ));
+        let mut req = request(fit_tray_icon(small.clone()));
+        assert!(matches!(resources.match_small(&req), SmallMatch::Unique(_)));
+
+        // 模拟 200% 缩放且横向偏移一个物理像素的 Explorer 采样。
+        let mut raw = solid(34, [200, 200, 200, 255]);
+        let scaled = normalize_square(&small, 32).unwrap();
+        for (i, p) in scaled.px.chunks_exact(4).enumerate() {
+            let j = ((i / 32 + 1) * 34 + i % 32 + 2) * 4;
+            for c in 0..3 {
+                Arc::make_mut(&mut raw.px)[j + c] = p[c] + ((255 - p[3] as u16) * 200 / 255) as u8;
+            }
+        }
+        let (frame, capture) = tray_sample(raw.clone()).unwrap();
+        let r = Arc::get_mut(&mut req).unwrap();
+        r.frame = frame;
+        r.capture = capture;
+        assert!(matches!(resources.match_small(&req), SmallMatch::Unique(_)));
+        resources.0.front_mut().unwrap().2.push(Group {
+            high: solid(96, [40, 120, 60, 255]),
+            small: vec![small],
+        });
+        assert!(matches!(resources.match_small(&req), SmallMatch::Ambiguous));
+        let i = (17 * 34 + 17) * 4;
+        Arc::make_mut(&mut raw.px)[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+        Arc::get_mut(&mut req).unwrap().capture = Some(raw);
+        assert!(matches!(resources.match_small(&req), SmallMatch::Missing));
     }
 
     #[test]
@@ -411,7 +588,13 @@ mod tests {
         resources.0.push_back((
             "test".into(),
             1,
-            colors.map(|color| solid(96, color)).to_vec(),
+            colors
+                .into_iter()
+                .map(|color| Group {
+                    high: solid(96, color),
+                    small: vec![],
+                })
+                .collect(),
         ));
         for color in [colors[0], colors[1], colors[0]] {
             let icon = resources.resolve(&request(solid(32, color))).unwrap();
@@ -436,17 +619,23 @@ mod tests {
         resources.0.push_back((
             "test".into(),
             1,
-            vec![high.clone(), solid(96, [21, 30, 40, 255])],
+            [high.clone(), solid(96, [21, 30, 40, 255])]
+                .into_iter()
+                .map(|high| Group {
+                    high,
+                    small: vec![],
+                })
+                .collect(),
         ));
         assert!(resources.resolve(&old).is_none());
         let mut entries = VecDeque::from([old.clone(), new.clone()].map(|request| Entry {
             request,
             result: None,
         }));
-        assert!(publish(&mut entries, &old, Some(high.clone())));
-        assert!(!publish(&mut entries, &new, Some(high.clone())));
+        assert!(publish(&mut entries, &old, Some(high.clone()), false));
+        assert!(!publish(&mut entries, &new, Some(high.clone()), false));
         assert!(entries[1].result.is_none());
         entries.pop_front();
-        assert!(!publish(&mut entries, &old, Some(high)));
+        assert!(!publish(&mut entries, &old, Some(high), false));
     }
 }

@@ -92,16 +92,16 @@ pub fn shelf_icon_pixels(
         .and_then(|key| app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE));
     let window = tray_icons.get(&format!("win:{}", item.key));
     // 仍以当前原生帧为准。高清匹配只决定本帧怎么画，绝不写回采样缓存。
-    let native = item.uia_key.as_deref().and_then(|key| tray_icons.get_for_display(key));
+    let native = item.uia_key.as_deref().and_then(|key| tray_icons.display_sample(key));
     let from_window = native.is_none() && window.is_some();
-    let Some(shown) = native.or_else(|| window.clone().map(fit_tray_icon))
-        .or_else(|| tray_icons.get_for_display(&item.key)) else {
+    let Some((shown, capture)) = native.or_else(|| window.clone().map(|p| (fit_tray_icon(p), None)))
+        .or_else(|| tray_icons.display_sample(&item.key)) else {
         return app.map(fit_tray_icon);
     };
     if shown.w.max(shown.h) < 64 && shown.w.min(shown.h) >= 8 {
         let padded = from_window && window.as_ref().is_some_and(|p| p.w >= shown.w * 2 && p.h >= shown.h * 2);
         let candidate = if from_window { None } else { window };
-        if let Some(hd) = tray_icons.hd.lookup(tray_icons.notify_window, item, shown.clone(), padded, app, candidate) {
+        if let Some(hd) = tray_icons.hd.lookup(tray_icons.notify_window, item, shown.clone(), padded, app, candidate, capture) {
             return Some(hd);
         }
     }
@@ -1935,7 +1935,15 @@ fn icon_from_surface(bounds: &RECT, dib: &DibTarget, rect: RECT) -> Option<IconP
         let offset = y as usize * stride;
         pixels.extend_from_slice(&src[offset + start..offset + end]);
     }
-    crate::dock::icons::key_out_icon_background(pixels, rect.right - rect.left, rect.bottom - rect.top)
+    Some(IconPixels { w: (rect.right - rect.left) as u32, h: (rect.bottom - rect.top) as u32, px: Arc::new(pixels) })
+}
+
+/// 提醒继续使用原先的抠图和缩放流程，另保留同一时刻带一像素背景边的原图供显示匹配。
+fn tray_sample(raw: IconPixels) -> Option<(IconPixels, Option<IconPixels>)> {
+    let keyed = crate::dock::icons::key_out_icon_background((*raw.px).clone(), raw.w as i32, raw.h as i32)?;
+    let cropped = crop_opaque(&keyed).filter(looks_like_real_icon)?;
+    let capture = (raw.w == raw.h && (10..=66).contains(&raw.w)).then_some(raw);
+    Some((normalize_square(&cropped, 32)?, capture))
 }
 
 /// 同时刷新按钮与图像矩形，避免动画期间用两个不同时间点的坐标采样。
@@ -2094,14 +2102,9 @@ fn capture_overflow_buttons(
         } else {
             icon_from_surface(&bounds, &dib, area)
         };
-        if let Some(pixels) = raw
-            .as_ref()
-            .and_then(crop_opaque)
-            .filter(|cropped| looks_like_real_icon(cropped))
-            .and_then(|p| normalize_square(&p, 32))
-        {
+        if let Some((pixels, capture)) = raw.and_then(tray_sample) {
             button.attention_sampled = verified_sample_owner(button, registered);
-            icons_changed |= cache.insert_live_if_changed(&button.item.key, pixels, generation);
+            icons_changed |= cache.insert_with_source(&button.item.key, pixels, generation, IconSource::Live, capture);
         }
     }
     (completed, icons_changed)
@@ -2154,15 +2157,11 @@ fn collect_snapshot(
         buttons
             .iter_mut()
             .map(|button| {
-                if let Some(pixels) = capture_button(button, covered, &mut printed)
-                    .as_ref()
-                    .and_then(crop_opaque)
-                    .filter(|cropped| looks_like_real_icon(cropped))
-                    .and_then(|p| normalize_square(&p, 32))
+                if let Some((pixels, capture)) = capture_button(button, covered, &mut printed).and_then(tray_sample)
                 {
                     button.attention_sampled = verified_sample_owner(button, registered);
                     let first_live = !cache.is_live(&button.item.key);
-                    let changed = cache.insert_live_if_changed(&button.item.key, pixels, generation);
+                    let changed = cache.insert_with_source(&button.item.key, pixels, generation, IconSource::Live, capture);
                     if let Some(id) = button.item.registration.filter(|_| first_live && changed) {
                         crate::log::log(&format!("托盘图标已从 Explorer 同步实时图像：{id}"));
                     }
@@ -2775,13 +2774,28 @@ const OVERFLOW_INIT_COOLDOWN: Duration = Duration::from_secs(8);
 /// 无焦点复用溢出面板失败（空壳/未就绪/越界）后的重试退避时间。
 const OVERFLOW_REUSE_BACKOFF: Duration = Duration::from_secs(6);
 
+/// 原始截图和去背景图必须同帧更新，截图只参与高清匹配，不进入提醒哈希。
+struct CachedTrayIcon {
+    icon: IconPixels,
+    generation: u64,
+    hash: u64,
+    source: IconSource,
+    capture: Option<IconPixels>,
+}
+
+impl CachedTrayIcon {
+    fn cost(&self) -> usize {
+        self.icon.px.len() + self.capture.as_ref().map_or(0, |raw| raw.px.len()) + 64
+    }
+}
+
 /// 图标像素缓存（托盘镜像与窗口实时图标，预算 2 MB）。
 pub struct TrayIconCache {
     /// 主窗口接收异步像素更新通知，未绑定的缓存可用于单测和初始视图。
     notify_window: isize,
     /// 高清候选和逐帧匹配结果独立于提醒、注册表及实时采样。
     hd: hd::DisplayCache,
-    inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
+    inner: Mutex<HashMap<String, CachedTrayIcon>>,
     bytes: std::sync::atomic::AtomicUsize,
     registrations: Mutex<Option<(u32, u64, Option<Instant>, Arc<[Registration]>)>>,
     /// 同路径同 UID 的图标各自保留对应的回调窗口，完整扫描成功后才更新。
@@ -2978,7 +2992,7 @@ impl TrayIconCache {
             let key = format!("tray:{id}");
             attention.clear(&key);
             if let Some(entry) = map.get_mut(&key) {
-                entry.3 = IconSource::Registry;
+                entry.source = IconSource::Registry;
             }
             // 已退出的图标不会再来写入，派生状态必须一并丢弃，否则随历史图标无限增长。
             self.forget_key(&key);
@@ -3030,20 +3044,20 @@ impl TrayIconCache {
         }
     }
 
-    fn insert_with_source(&self, key: &str, px: IconPixels, generation: u64, source: IconSource) -> bool {
+    fn insert_with_source(&self, key: &str, px: IconPixels, generation: u64, source: IconSource, capture: Option<IconPixels>) -> bool {
         let hash = fnv1a64(&px.px);
-        let cost = px.px.len() + 64;
+
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let current = map.get_mut(key);
         // 落后代的结果不能污染快照哈希和实时帧稳定性计数。
-        if current.as_ref().is_some_and(|cur| cur.1 > generation) {
+        if current.as_ref().is_some_and(|cur| cur.generation > generation) {
             return false;
         }
         if source == IconSource::Registry {
             let changed = self.note_registry_hash(key, hash);
             // 采样间隔不能证明应用已切换状态。同一注册项只有快照像素真正变化才允许替换实时图标。
             // 快照追上实时画面时只更新注册表哈希，不能冒充本轮实时采样。
-            if current.as_ref().is_some_and(|cur| cur.3 == IconSource::Live && (!changed || cur.2 == hash)) {
+            if current.as_ref().is_some_and(|cur| cur.source == IconSource::Live && (!changed || cur.hash == hash)) {
                 return false;
             }
         } else {
@@ -3051,23 +3065,25 @@ impl TrayIconCache {
             self.note_live_frame(key, hash);
         }
         if let Some(cur) = current {
-            if cur.2 == hash {
-                cur.1 = generation;
-                cur.3 = source;
+            if cur.hash == hash && cur.capture.is_some() == capture.is_some() {
+                cur.generation = generation;
+                cur.source = source;
                 return false;
             }
         }
         if source == IconSource::Registry {
             self.note_registry_baseline(key, &px);
         }
-        if let Some(old) = map.insert(key.to_string(), (px, generation, hash, source)) {
-            let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
+        let entry = CachedTrayIcon { icon: px, generation, hash, source, capture };
+        let cost = entry.cost();
+        if let Some(old) = map.insert(key.to_string(), entry) {
+            let _ = self.bytes.fetch_sub(old.cost(), Ordering::SeqCst);
         }
         let _ = self.bytes.fetch_add(cost, Ordering::SeqCst);
         while self.bytes.load(Ordering::SeqCst) > TRAY_ICON_BUDGET {
-            let Some(k) = map.iter().min_by_key(|(_, (_, g, _, _))| *g).map(|(k, _)| k.clone()) else { break };
+            let Some(k) = map.iter().min_by_key(|(_, entry)| entry.generation).map(|(k, _)| k.clone()) else { break };
             if let Some(old) = map.remove(&k) {
-                let _ = self.bytes.fetch_sub(old.0.px.len() + 64, Ordering::SeqCst);
+                let _ = self.bytes.fetch_sub(old.cost(), Ordering::SeqCst);
             }
             self.forget_key(&k);
         }
@@ -3186,12 +3202,13 @@ impl TrayIconCache {
 
     /// 写入静态注册快照或常规图标并在像素哈希变化时返回 true，避免重复触发重绘。
     pub fn insert_if_changed(&self, key: &str, px: IconPixels, generation: u64) -> bool {
-        self.insert_with_source(key, px, generation, IconSource::Registry)
+        self.insert_with_source(key, px, generation, IconSource::Registry, None)
     }
 
     /// 写入实时托盘抓图图标；可覆盖注册表静态快照，像素变化时返回 true。
+    #[cfg(test)]
     pub fn insert_live_if_changed(&self, key: &str, px: IconPixels, generation: u64) -> bool {
-        self.insert_with_source(key, px, generation, IconSource::Live)
+        self.insert_with_source(key, px, generation, IconSource::Live, None)
     }
 
     /// 判断指定图标键是否已经拥有实时抓图版本（未停留在注册表静态快照）。
@@ -3200,13 +3217,13 @@ impl TrayIconCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .is_some_and(|(_, _, _, source)| *source == IconSource::Live)
+            .is_some_and(|entry| entry.source == IconSource::Live)
     }
 
     /// 提醒判定要求缓存仍持有这轮实时采样，防止使用旧帧或其他线程写入的注册表快照。
     pub fn has_live_sample(&self, key: &str, generation: u64) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
-            .is_some_and(|entry| entry.1 == generation && entry.3 == IconSource::Live)
+            .is_some_and(|entry| entry.generation == generation && entry.source == IconSource::Live)
     }
 
     pub fn insert(&self, key: &str, px: IconPixels, generation: u64) {
@@ -3214,14 +3231,19 @@ impl TrayIconCache {
     }
 
     pub fn get(&self, key: &str) -> Option<IconPixels> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|(p, _, _, _)| p.clone())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|entry| entry.icon.clone())
     }
 
     /// 同一次读取取得来源和像素。实时帧已经裁边居中，直接复用，其他来源在锁外处理。
     pub(super) fn get_for_display(&self, key: &str) -> Option<IconPixels> {
-        let (icon, source) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
-            .map(|(p, _, _, source)| (p.clone(), *source))?;
-        Some(if source == IconSource::Live { icon } else { fit_tray_icon(icon) })
+        self.display_sample(key).map(|(icon, _)| icon)
+    }
+
+    /// 同锁取得当前帧和匹配依据，防止刷新期间将旧截图用于新状态。
+    fn display_sample(&self, key: &str) -> Option<(IconPixels, Option<IconPixels>)> {
+        let (icon, source, capture) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+            .map(|entry| (entry.icon.clone(), entry.source, entry.capture.clone()))?;
+        Some(if source == IconSource::Live { (icon, capture) } else { (fit_tray_icon(icon), None) })
     }
 
     /// 提醒视觉状态：处于提醒态时返回当前相位，供渲染层叠加强调色角标。

@@ -827,7 +827,7 @@ fn convert_icon_pixels(raw: Vec<u8>, rw: u32, rh: u32, target: u32) -> Option<Ic
     Some(defringe_white_matte_edges(IconPixels { w: target, h: target, px: Arc::new(out) }))
 }
 
-/// 截取屏幕矩形为预乘 BGRA 像素（用于托盘图标镜像）。
+/// 保留屏幕原始 BGRA，托盘采样统一在核对高清资源前生成去背景副本。
 pub fn capture_screen_rect(x: i32, y: i32, w: i32, h: i32) -> Option<IconPixels> {
     if w <= 0 || h <= 0 || w > 256 || h > 256 {
         return None;
@@ -864,12 +864,12 @@ pub fn capture_screen_rect(x: i32, y: i32, w: i32, h: i32) -> Option<IconPixels>
         let slice = std::slice::from_raw_parts(ptr as *const u8, (w * h * 4) as usize);
         let px = slice.to_vec();
         let _ = DeleteObject(HGDIOBJ(bmp.0));
-        key_out_icon_background(px, w, h)
+        Some(IconPixels { w: w as u32, h: h as u32, px: Arc::new(px) })
     }
 }
 
 /// 从 1px 外圈边缘计算稳健背景色与波动幅度（按通道取中位数以抗单边亮线/亚克力噪点）。
-fn sample_perimeter_background(px: &[u8], w: usize, h: usize) -> Option<(u8, u8, u8, u16)> {
+pub(crate) fn sample_perimeter_background(px: &[u8], w: usize, h: usize) -> Option<(u8, u8, u8, u16)> {
     if w == 0 || h == 0 || px.len() < w * h * 4 {
         return None;
     }
