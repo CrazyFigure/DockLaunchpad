@@ -2461,7 +2461,7 @@ fn render_surface(dlg: &mut Dlg, app: &mut App) -> Option<(HDC, i32, i32)> {
     }
     let mut sf = dlg.target.surface()?;
     let s = dlg.scale;
-    paint_frame(dlg, &l, &mut sf, dc);
+    paint_frame(dlg, &l, &mut sf, dc, app.update.has_update_notice());
     if dlg.page == Page::About {
         dlg.lp_apps.hide_search();
         paint_about(dlg, app, &l, &mut sf, dc);
@@ -2533,7 +2533,7 @@ fn paint_to_dc(dlg: &mut Dlg, app: &mut App, target_dc: HDC) {
 }
 
 /// 侧栏、标题栏、关闭按钮与导航。
-fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
+fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC, update_notice: bool) {
     let s = dlg.scale;
     let p = &dlg.pal;
     sf.clear(p.window);
@@ -2586,6 +2586,12 @@ fn paint_frame(dlg: &Dlg, l: &Layout, sf: &mut Surface, dc: HDC) {
         draw_nav_icon(sf, page, icx, cy, s);
         let tc = if active { p.accent } else { p.text };
         draw_text(dc, NAV[i].1, dlg.font_nav, &rc(r.left + dlg.px(40.0), r.top, r.right - dlg.px(8.0), r.bottom), tc, TextAlign::Left, true, false);
+        // 红点紧跟实际文字宽度，选中「关于」后仍保留，直到新版运行。
+        if page == Page::About && update_notice {
+            let width = measure_text(dc, NAV[i].1, dlg.font_nav).0;
+            let x = r.left + dlg.px(40.0) + width + dlg.px(10.0);
+            sf.fill_circle(x as f32, cy, 4.0 * s, rgb(0xFF3B30, 1.0));
+        }
         focus_ring(dlg, sf, Hit::Nav(page), *r, s);
     }
     let vr = rc(dlg.px(16.0), l.h - dlg.px(28.0), l.sidebar_w - dlg.px(8.0), l.h - dlg.px(8.0));
@@ -3272,7 +3278,13 @@ fn paint_about(dlg: &mut Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC) 
         sf.fill_rrect(&a.btn, 8.0 * s, p.control_bg);
         draw_text(dc, "处理中", dlg.font_btn, &a.btn, p.text_secondary, TextAlign::Center, true, false);
     } else {
-        draw_button(sf, dc, &a.btn, if u.bundle.is_some() { "一键更新" } else { "检测更新" }, dlg.font_btn, BtnStyle::Primary, dlg.hover == Hit::UpdateBtn, dlg.pressed == Hit::UpdateBtn, s);
+        // 通过本次检测后才显示红色安装按钮。
+        let (label, style) = if u.bundle.is_some() {
+            ("一键更新", BtnStyle::Update)
+        } else {
+            ("检测更新", BtnStyle::Primary)
+        };
+        draw_button(sf, dc, &a.btn, label, dlg.font_btn, style, dlg.hover == Hit::UpdateBtn, dlg.pressed == Hit::UpdateBtn, s);
     }
     focus_ring(dlg, sf, Hit::UpdateBtn, a.btn, s);
     let divider = l.rows[0].top;
@@ -3938,6 +3950,37 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 检查真实设置窗口的绘制结果，切到关于页不应消除提醒。
+    #[test]
+    fn update_notice_and_install_button_render_in_red() {
+        use windows::Win32::Graphics::Gdi::GetPixel;
+        crate::app::tests::with_test_dock(|app| unsafe {
+            let settings = Settings::open(app).unwrap();
+            let dlg = &mut *settings.dlg;
+            app.sync_manual_update_result(Some(update::UpdateBundle {
+                version: "99.0.10".into(),
+                channel: update::Channel::GitHub,
+                notes: Vec::new(),
+                local_path: None,
+            }));
+            for page in [Page::General, Page::About] {
+                dlg.navigate(page, app);
+                dlg.hover = Hit::None;
+                let (dc, _, _) = render_surface(dlg, app).unwrap();
+                let layout = dlg.layout(dc, app);
+                let index = NAV.iter().position(|item| item.0 == Page::About).unwrap();
+                let nav = layout.nav[index];
+                let x = nav.left + dlg.px(40.0) + measure_text(dc, "关于", dlg.font_nav).0 + dlg.px(10.0);
+                assert_eq!(GetPixel(dc, x, (nav.top + nav.bottom) / 2).0, 0x303BFF);
+                if page == Page::About {
+                    let btn = layout.about.btn;
+                    assert_eq!(GetPixel(dc, btn.left + dlg.px(6.0), (btn.top + btn.bottom) / 2).0, 0x3120CE);
+                }
+            }
+            let _ = SendMessageW(settings.hwnd(), WM_CLOSE, WPARAM(0), LPARAM(0));
+        });
+    }
 
     /// 在真实设置窗口逐档悬停，核对未选档位、提示锚点和单行显示宽度。
     #[test]

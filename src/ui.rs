@@ -263,6 +263,8 @@ pub enum CheckState {
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BtnStyle {
+    /// 可直接安装的更新使用红底，与常规检测按钮区分。
+    Update,
     Primary,
     Secondary,
     Ghost,
@@ -2929,6 +2931,10 @@ pub fn draw_button(
 ) {
     let rad = 8.0 * scale;
     let (bg, border, fg) = match style {
+        BtnStyle::Update => {
+            let color = if pressed { 0x991B1B } else if hover { 0xE12D39 } else { 0xCE2031 };
+            (rgb(color, 1.0), None, rgb(0xFFFFFF, 1.0))
+        }
         BtnStyle::Primary => {
             let b = if pressed {
                 rgb(0x0958D9, 1.0)

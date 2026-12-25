@@ -1050,7 +1050,8 @@ fn render_dialog(
             &l.primary_btn,
             spec.primary_label,
             fonts.btn,
-            BtnStyle::Primary,
+            // 仅一键更新使用红色，重新检测和关闭仍使用普通主按钮。
+            if matches!(state, DialogState::Available { .. }) { BtnStyle::Update } else { BtnStyle::Primary },
             hover == Hit::Primary,
             pressed == Hit::Primary,
             s,

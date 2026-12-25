@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use super::App;
-use crate::config::{General, AUTO_UPDATE_RETRY_SECS, AUTO_UPDATE_STARTUP_DELAY_MS};
+use crate::config::{General, Store, AUTO_UPDATE_RETRY_SECS, AUTO_UPDATE_STARTUP_DELAY_MS};
 use crate::update::{self, CheckResult, UpdateBundle, WorkerEvent};
 
+/// 只保存提醒版本，下载地址和本地安装路径始终由本次检测决定。
+const UPDATE_NOTICE: &str = "update_notice.txt";
 const STARTUP_DELAY: Duration = Duration::from_millis(AUTO_UPDATE_STARTUP_DELAY_MS as u64);
 const RETRY_INTERVAL: Duration = Duration::from_secs(AUTO_UPDATE_RETRY_SECS);
 
@@ -29,6 +31,8 @@ enum Activity {
 }
 
 pub struct UpdateState {
+    /// 与临时检测结果分开，查看弹窗、下载失败或重启均不清除。
+    notice_version: Option<String>,
     pub status: String,
     pub failed: bool,
     /// 下载进度，单位为万分比。
@@ -48,6 +52,7 @@ impl UpdateState {
     /// 更新结果和下载进度由主窗口持有，打开或关闭设置页时均可继续更新。
     pub fn new(now: Instant) -> Self {
         Self {
+            notice_version: None,
             status: "检测可用的正式版本".into(),
             failed: false,
             progress: None,
@@ -59,6 +64,34 @@ impl UpdateState {
             prompted_versions: HashSet::new(),
             pending_popup: None,
         }
+    }
+
+    /// 以实际运行版本确认升级成功，较低的中间版本仍需保留提醒。
+    pub(super) fn restore(now: Instant, store: &Store, installed: &str) -> Self {
+        let mut state = Self::new(now);
+        let path = store.dir.join(UPDATE_NOTICE);
+        if let Ok(version) = std::fs::read_to_string(&path) {
+            if update::stable_version(&version) > update::stable_version(installed) {
+                state.status = format!("发现新版本 v{version}，请重新检测");
+                state.notice_version = Some(version);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        state
+    }
+
+    /// 自动检测和手动检测共用最高版本，重复检测不写盘。
+    fn remember_update(&mut self, store: &Store, version: &str) {
+        let known = self.notice_version.as_deref().unwrap_or(update::VERSION);
+        if update::stable_version(version) > update::stable_version(known) {
+            self.notice_version = Some(version.to_owned());
+            crate::config::write_atomic(&store.dir.join(UPDATE_NOTICE), version.as_bytes(), false);
+        }
+    }
+
+    pub fn has_update_notice(&self) -> bool {
+        self.notice_version.is_some()
     }
 
     /// 仅登记已验签的安装包，避免退出期间提前启动更新器或留下可被清理的临时副本。
@@ -183,6 +216,7 @@ impl App {
         self.update.next_check = CheckSchedule::AfterSuccess(Instant::now());
         match bundle {
             Some(b) => {
+                self.update.remember_update(&self.store, &b.version);
                 self.update.prompted_versions.insert(b.version.clone());
                 self.show_update_status(
                     &format!("发现新版本 v{} · {}", b.version, b.channel.name()),
@@ -192,7 +226,7 @@ impl App {
             }
             None => {
                 self.update.bundle = None;
-                self.show_update_status("当前已是最新版本", false);
+                self.show_no_update_result();
             }
         }
     }
@@ -295,6 +329,7 @@ impl App {
                 }) {
                     return;
                 }
+                self.update.remember_update(&self.store, &bundle.version);
                 let version = bundle.version.clone();
                 self.show_update_status(
                     &format!("发现新版本 v{version} · {}", bundle.channel.name()),
@@ -312,7 +347,7 @@ impl App {
             CheckResult::Latest(_) => {
                 self.update.bundle = None;
                 self.update.pending_popup = None;
-                self.show_update_status("当前已是最新版本", false);
+                self.show_no_update_result();
                 if automatic {
                     crate::log::log("自动检测更新：当前已是最新版本");
                 }
@@ -323,6 +358,15 @@ impl App {
                     self.show_update_status("检测失败，请检查网络后重试", true);
                 }
             }
+        }
+    }
+
+    /// 渠道暂时查不到曾发现的版本时，避免「已是最新」与未升级红点矛盾。
+    fn show_no_update_result(&mut self) {
+        if let Some(version) = &self.update.notice_version {
+            self.show_update_status(&format!("本次未检测到 v{version}，请稍后重试"), false);
+        } else {
+            self.show_update_status("当前已是最新版本", false);
         }
     }
 
@@ -343,6 +387,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_notice_survives_restart_until_target_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_owned());
+        let now = Instant::now();
+        let mut state = UpdateState::new(now);
+        state.remember_update(&store, "99.0.10");
+        state.remember_update(&store, "99.0.9");
+        state.sync_enabled(false);
+        assert!(state.has_update_notice());
+        assert!(UpdateState::restore(now, &store, "99.0.9").has_update_notice());
+        assert!(!UpdateState::restore(now, &store, "99.0.10").has_update_notice());
+        assert!(!store.dir.join(UPDATE_NOTICE).exists());
+    }
 
     #[test]
     fn install_is_deferred_until_shutdown_and_consumed_once() {

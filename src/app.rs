@@ -1306,6 +1306,8 @@ pub fn run(launch: StartupLaunch) -> i32 {
     taskbar.recover_previous(std::process::id());
     monitor::refresh();
     let icon_worker = IconWorker::start(hwnd, store.icons_dir());
+    // 在配置目录移入 App 前恢复尚未安装的更新提醒。
+    let update = updates::UpdateState::restore(Instant::now(), &store, crate::update::VERSION);
     let app = Box::new(App {
         hinst,
         hwnd,
@@ -1394,7 +1396,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
         dock_color_busy: false,
         last_beat: Instant::now(),
         menu_ctx: MenuCtx::None,
-        update: updates::UpdateState::new(Instant::now()),
+        update,
         exiting: false,
     });
     let ptr = Box::into_raw(app);
