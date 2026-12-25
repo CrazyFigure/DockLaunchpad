@@ -9295,6 +9295,54 @@ pub(crate) mod tests {
         });
     }
 
+    /// 需系统任务栏可见、微信图标在主托盘持续闪烁。仅模拟已错过的窗口请求，使用真实 UIA 事件。
+    #[test]
+    #[ignore]
+    fn live_weixin_tray_blink_reaches_topbar() {
+        with_test_dock(|app| {
+            let item = tray_mirror::live_blink_test_item(r"\weixin.exe").expect("微信需在主托盘可见");
+            let key = item.key.clone();
+            let pid = item.owner_pid.or_else(|| item.owner_pids.first().copied()).expect("微信进程");
+            let hwnd = item.callback_hwnd.unwrap_or(0);
+            let mut bar = TopBar::new(std::ptr::null_mut(), app.docks[0].monitor, &app.config.topbar, &app.config.appearance).unwrap();
+            bar.tray_items.push(item);
+            bar.pinned.push(key.clone());
+            app.topbars.push(bar);
+            app.topbar_visible = true;
+            app.config.topbar.tray_attention = true;
+            // 能取得微信回调窗口时走完整的 Shell 消息入口，否则按已绑定的进程模拟请求。
+            if hwnd != 0 {
+                app.on_shell_hook(HSHELL_FLASH_CODE, hwnd);
+            } else {
+                assert!(app.seen_instance_keys(pid, None).contains(&key));
+                app.tray_blinks.insert(key.clone(), crate::attention::state::TrayBlink::new(hwnd, pid, Instant::now()));
+            }
+            assert!(app.tray_blinks.contains_key(&key));
+            crate::attention::watcher::MISS_FIRST_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::attention::start(app.hwnd);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut count = 0;
+            let mut msg = MSG::default();
+            let event = crate::attention::WM_APP_ATTENTION_EVENT;
+            while Instant::now() < deadline && !app.tray_icons.is_flashing(&key) {
+                while unsafe { PeekMessageW(&mut msg, app.hwnd, event, event, PM_REMOVE).as_bool() } {
+                    let raw = unsafe { Box::from_raw(msg.lParam.0 as *mut crate::attention::RawEvent) };
+                    if matches!(*raw, crate::attention::RawEvent::TrayIconUpdated { name_at: Some(_), .. }) {
+                        count += 1;
+                        // 限制测试期间的额外抓图，避免改变任务栏的真实可见性。
+                        app.last_forced_tray_refresh = Some(Instant::now());
+                        app.on_attention_event(*raw);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            crate::attention::stop();
+            app.topbars.pop().unwrap().destroy();
+            eprintln!("使用回调窗口={} 原生托盘事件数={count}", hwnd != 0);
+            assert!(app.tray_icons.attention_visual(&key).is_some());
+        });
+    }
+
     /// 回放微信实测的同值更新间隔，验证单次系统请求、重复回调和静默后的两端表现。
     #[test]
     fn tray_blink_confirms_repeated_name_events_without_an_icon_baseline() {

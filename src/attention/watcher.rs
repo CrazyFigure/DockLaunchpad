@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
     IUIAutomationPropertyChangedEventHandler, IUIAutomationPropertyChangedEventHandler_Impl,
     TreeScope_Subtree, UIA_ControlTypePropertyId, UIA_HelpTextPropertyId, UIA_ItemStatusPropertyId,
     UIA_NamePropertyId, UIA_PROPERTY_ID, SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
@@ -312,12 +312,39 @@ unsafe extern "system" fn watch_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// 订阅主任务栏与溢出面板的 UIA 子树。图标可能落在任一区域，必须同时覆盖。
-unsafe fn subscribe(uia: &IUIAutomation) -> usize {
-    let _ = uia.RemoveAllEventHandlers();
-    let mut count = 0;
-    for hwnd in crate::topbar::tray_mirror::attention_roots() {
-        let Ok(root) = uia.ElementFromHandle(hwnd) else { continue };
+/// 与图标扫描使用相同的 UIA 客户端。启动时 Explorer 可能尚未就绪，创建失败也允许重试。
+unsafe fn create_client() -> Option<IUIAutomation> {
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+    if let Ok(client) = uia.cast::<IUIAutomation2>() {
+        let _ = client.SetConnectionTimeout(1000);
+        let _ = client.SetTransactionTimeout(1000);
+    }
+    Some(uia)
+}
+
+/// 现场测试模拟首次扫描时 Explorer 还未创建任务栏，后续重试使用真实系统窗口。
+#[cfg(test)]
+pub(crate) static MISS_FIRST_ROOTS: AtomicBool = AtomicBool::new(false);
+
+/// 只补订缺失的根节点，溢出面板暂不可用时不能中断已正常工作的主任务栏。
+unsafe fn subscribe(uia: &IUIAutomation, subscribed: &mut Vec<HWND>) -> bool {
+    #[cfg(test)]
+    if MISS_FIRST_ROOTS.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    let roots = crate::topbar::tray_mirror::attention_roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let mut complete = true;
+    for hwnd in roots {
+        if subscribed.contains(&hwnd) {
+            continue;
+        }
+        let Ok(root) = uia.ElementFromHandle(hwnd) else {
+            complete = false;
+            continue;
+        };
         let property_handler: IUIAutomationPropertyChangedEventHandler = TrayPropertyWatcher.into();
         let properties = [
             UIA_NamePropertyId,
@@ -325,14 +352,18 @@ unsafe fn subscribe(uia: &IUIAutomation) -> usize {
             UIA_ItemStatusPropertyId,
             UIA_ControlTypePropertyId,
         ];
-        if uia
-            .AddPropertyChangedEventHandlerNativeArray(&root, TreeScope_Subtree, None, &property_handler, &properties)
-            .is_ok()
-        {
-            count += 1;
+        if uia.AddPropertyChangedEventHandlerNativeArray(&root, TreeScope_Subtree, None, &property_handler, &properties).is_ok() {
+            subscribed.push(hwnd);
+        } else {
+            complete = false;
         }
     }
-    count
+    complete
+}
+
+/// 首次失败半秒后重试，持续失败时逐步退避；正常订阅后不再轮询 UIA。
+fn retry_delay(failures: u32) -> Duration {
+    RESUBSCRIBE_INTERVAL * (1 << failures.saturating_sub(1).min(4))
 }
 
 fn run() {
@@ -377,14 +408,10 @@ fn run() {
         .unwrap_or_default();
         CONTROL_HWND.store(control.0 as isize, Ordering::SeqCst);
 
-        let uia: Option<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
-        if let Some(client) = uia.as_ref().and_then(|client| client.cast::<IUIAutomation2>().ok()) {
-            // Explorer 无响应时限制单次 UIA 请求的等待，避免回调线程被拖死。
-            let _ = client.SetConnectionTimeout(1000);
-            let _ = client.SetTransactionTimeout(1000);
-        }
-        let subscribed = uia.as_ref().map(|client| subscribe(client)).unwrap_or(0);
-        crate::log::log(&format!("attention: 事件订阅根节点数={subscribed}"));
+        let mut uia: Option<IUIAutomation> = None;
+        let mut subscribed = Vec::new();
+        let mut failures = 0u32;
+        let mut next_attempt = Some(Instant::now());
 
         let foreground_hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -423,22 +450,44 @@ fn run() {
         }
 
         let mut msg = MSG::default();
-        let mut last_resubscribe = Instant::now();
+        let mut last_attempt = None::<Instant>;
         while !STOP.load(Ordering::SeqCst) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
             }
-            // 请求在节流期内保留标志，等间隔满足后再执行，避免连续重建时丢失重订阅。
-            if RESUBSCRIBE.load(Ordering::SeqCst) && last_resubscribe.elapsed() >= RESUBSCRIBE_INTERVAL {
-                RESUBSCRIBE.store(false, Ordering::SeqCst);
-                last_resubscribe = Instant::now();
-                let count = uia.as_ref().map(|client| subscribe(client)).unwrap_or(0);
-                crate::log::log(&format!("attention: 重新订阅根节点数={count}"));
+            // Explorer 重建时丢弃旧元素；普通启动失败则保留成功的订阅并自动补齐。
+            let now = Instant::now();
+            let rebuild = RESUBSCRIBE.load(Ordering::SeqCst)
+                && last_attempt.is_none_or(|at| now.duration_since(at) >= RESUBSCRIBE_INTERVAL);
+            if rebuild || next_attempt.is_some_and(|at| now >= at) {
+                if rebuild {
+                    RESUBSCRIBE.store(false, Ordering::SeqCst);
+                    if let Some(client) = uia.as_ref() {
+                        let _ = client.RemoveAllEventHandlers();
+                    }
+                    subscribed.clear();
+                    failures = 0;
+                }
+                if uia.is_none() {
+                    uia = create_client();
+                }
+                let complete = uia.as_ref().is_some_and(|client| subscribe(client, &mut subscribed));
+                let finished = Instant::now();
+                last_attempt = Some(finished);
+                if complete || failures == 0 || failures.is_power_of_two() {
+                    crate::log::log(&format!("attention: 事件订阅根节点数={} 完成={complete} 重试次数={failures}", subscribed.len()));
+                }
+                next_attempt = if complete {
+                    None
+                } else {
+                    failures = failures.saturating_add(1);
+                    Some(finished + retry_delay(failures))
+                };
             }
             thread::sleep(Duration::from_millis(16));
         }
 
-        if let Some(client) = uia.as_ref() {
+        if let Some(client) = uia.take() {
             let _ = client.RemoveAllEventHandlers();
         }
         if !foreground_hook.is_invalid() {
@@ -500,6 +549,15 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 短暂故障须在五秒的闪烁确认期内有多次恢复机会，长期失败限制重试频率。
+    #[test]
+    fn subscription_retries_back_off_with_a_bounded_delay() {
+        assert_eq!(retry_delay(1), Duration::from_millis(500));
+        assert_eq!(retry_delay(2), Duration::from_secs(1));
+        assert_eq!(retry_delay(3), Duration::from_secs(2));
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(8));
+    }
 
     #[test]
     fn only_an_unambiguous_uia_control_can_route_an_icon_event() {

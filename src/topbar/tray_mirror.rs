@@ -1038,6 +1038,23 @@ pub(crate) fn attention_roots() -> Vec<HWND> {
     roots
 }
 
+/// 现场测试只读取当前可见的原生托盘，沿用生产路径的控件绑定和事件目标发布。
+#[cfg(test)]
+pub(crate) fn live_blink_test_item(exe: &str) -> Option<TrayItem> {
+    with_uia(|uia| {
+        let tray = primary_taskbar()?;
+        let registered = read_registrations(tray, &TrayIconCache::default(), bump_generation(), || false, None)?;
+        let (mut main, _) = scan_buttons(uia, tray, false);
+        associate_buttons(main.as_deref_mut(), None, &registered, &HashMap::new(), &Default::default());
+        let buttons = main.as_deref()?;
+        let item = buttons.iter().map(|button| &button.item).find(|item| {
+            item.app_exe.as_deref().is_some_and(|path| path.to_lowercase().ends_with(exe))
+        })?;
+        publish_attention_targets(Some(buttons), None, &HashSet::from([item.key.clone()]));
+        Some(item.clone())
+    }).flatten()
+}
+
 /// 把已固定图标的原生按钮发布给提醒子系统，用于把 UIA 事件定位到具体条目。
 fn publish_attention_targets(
     main: Option<&[NativeButton]>,
