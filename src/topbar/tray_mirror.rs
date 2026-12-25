@@ -98,10 +98,17 @@ pub fn shelf_icon_pixels(
 /// 快照、窗口和应用资源可能保留不同宽度的透明边。只在绘制时对齐实时采样的可见范围，
 /// 保留原始分辨率交给绘制器等比缩放，避免让裁边结果参与哈希和提醒判定。
 fn fit_tray_icon(icon: IconPixels) -> IconPixels {
-    crop_opaque(&icon)
-        // 闪烁过渡帧可能只剩小点或角标，不将其放大到整个图标槽。
-        .filter(|p| p.w.max(p.h) * 2 >= icon.w.max(icon.h))
-        .unwrap_or(icon)
+    let Some((cropped, x, y)) = crop_opaque_with_origin(&icon) else { return icon };
+    // 有些窗口把完整小图居中放在大画布上。小于半幅时要求包围盒跨过画布中心，
+    // 并通过实时采样的图案检查，避免把闪烁残留的小点、角标或细线放大。
+    if cropped.w.max(cropped.h) * 2 < icon.w.max(icon.h) {
+        let centered = x * 2 < icon.w && (x + cropped.w) * 2 > icon.w
+            && y * 2 < icon.h && (y + cropped.h) * 2 > icon.h;
+        if !centered || !looks_like_real_icon(&cropped) {
+            return icon;
+        }
+    }
+    cropped
 }
 
 impl TrayItem {
@@ -3374,6 +3381,11 @@ fn looks_like_real_icon(cropped: &IconPixels) -> bool {
 }
 
 fn crop_opaque(px: &IconPixels) -> Option<IconPixels> {
+    crop_opaque_with_origin(px).map(|(icon, _, _)| icon)
+}
+
+/// 保留可见区域在原画布上的左上角坐标，供显示时区分主体和角标。
+fn crop_opaque_with_origin(px: &IconPixels) -> Option<(IconPixels, u32, u32)> {
     let (w, h) = (px.w as usize, px.h as usize);
     let data = px.px.as_slice();
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
@@ -3395,7 +3407,7 @@ fn crop_opaque(px: &IconPixels) -> Option<IconPixels> {
     let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
     // 无留白时共享原图，避免每次绘制都分配像素缓冲区。
     if cw == w && ch == h {
-        return Some(px.clone());
+        return Some((px.clone(), 0, 0));
     }
     let mut out = vec![0u8; cw * ch * 4];
     for y in 0..ch {
@@ -3405,11 +3417,12 @@ fn crop_opaque(px: &IconPixels) -> Option<IconPixels> {
             out[di..di + 4].copy_from_slice(&data[si..si + 4]);
         }
     }
-    Some(IconPixels {
+    let cropped = IconPixels {
         w: cw as u32,
         h: ch as u32,
         px: Arc::new(out),
-    })
+    };
+    Some((cropped, x0 as u32, y0 as u32))
 }
 
 /// 双线性缩放为正方形（居中、保持比例）。
@@ -3556,6 +3569,34 @@ mod tests {
         assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, fallback.px);
         assert!(tray_icons.insert_if_changed(&item.key, native.clone(), 2));
         assert_eq!(shelf_icon_pixels(&item, &app_icons, &tray_icons).unwrap().px, native.px);
+    }
+
+    #[test]
+    fn small_window_icon_keeps_app_size_without_enlarging_corner_badges() {
+        // 同一个 12×12 图案放到 32×32 画布的中心或右下角，只有中心主体应裁边。
+        let padded = |offset: usize| {
+            let mut frame = solid_icon_32([0; 4]);
+            let data = Arc::make_mut(&mut frame.px);
+            for y in offset..offset + 12 {
+                for x in offset..offset + 12 {
+                    let i = (y * 32 + x) * 4;
+                    data[i..i + 4].copy_from_slice(&[20, 120, if x == offset + 6 { 0 } else { 255 }, 255]);
+                }
+            }
+            frame
+        };
+        let badge = padded(20);
+        assert!(Arc::ptr_eq(&fit_tray_icon(badge.clone()).px, &badge.px));
+
+        // 窗口图标异步到达后应填满原槽位，缓存仍保留未裁剪的像素。
+        let cache = TrayIconCache::default();
+        let item = tray_item("窗口图标", true);
+        let key = format!("win:{}", item.key);
+        let frame = padded(10);
+        cache.insert_if_changed(&key, frame.clone(), 1);
+        let icon = shelf_icon_pixels(&item, &crate::dock::icons::IconCache::default(), &cache).unwrap();
+        assert_eq!((icon.w, icon.h), (12, 12));
+        assert!(Arc::ptr_eq(&cache.get(&key).unwrap().px, &frame.px));
     }
 
     #[test]
