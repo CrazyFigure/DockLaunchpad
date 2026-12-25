@@ -90,8 +90,10 @@ fn is_monochrome_icon(icon: &IconPixels, bright: bool) -> bool {
     if total == 0 || icon.px.len() < total * 4 {
         return false;
     }
-    // 对高分辨率图标按步长采样，同步统计全可见像素与高不透明主干像素以兼容含半透明抗锯齿边的细线稿
-    let step = (total / 512).max(1);
+    // 在两个方向均匀采样，避免线性步长整除行宽时总是命中相同几列，漏掉局部彩色标记。
+    let width = icon.w as usize;
+    let height = icon.h as usize;
+    let step = (width.max(height) / 24).max(1);
     let mut trans = 0usize;
     let mut sampled = 0usize;
     let mut vis_w = 0.0f32;
@@ -103,9 +105,12 @@ fn is_monochrome_icon(icon: &IconPixels, bright: bool) -> bool {
     let mut core_bright_w = 0.0f32;
     let mut core_very_bright_w = 0.0f32;
     let mut core_color_w = 0.0f32;
+    let mut accent_w = 0.0f32;
     let px = icon.px.as_slice();
-    let mut idx = 0usize;
-    while idx < total {
+    let samples = (0..height).step_by(step).flat_map(|y| {
+        (0..width).step_by(step).map(move |x| y * width + x)
+    });
+    for idx in samples {
         let off = idx * 4;
         let a = px[off + 3];
         sampled += 1;
@@ -140,9 +145,12 @@ fn is_monochrome_icon(icon: &IconPixels, bright: bool) -> bool {
                 if sat > 0.22 {
                     core_color_w += w;
                 }
+                // 少量高饱和实色也可能是标志主体，忽略半透明抗锯齿边缘的色偏。
+                if sat > 0.40 {
+                    accent_w += w;
+                }
             }
         }
-        idx += step;
     }
     if sampled == 0 || vis_w <= 0.5 {
         return false;
@@ -158,6 +166,8 @@ fn is_monochrome_icon(icon: &IconPixels, bright: bool) -> bool {
     let core_color_ratio = if core_w > 0.0 { core_color_w / core_w } else { 1.0 };
 
     trans_ratio > 0.10
+        // 至少两个等效实心采样点且占主干的 1% 以上才视为彩色，容忍孤立噪点。
+        && accent_w < (core_w * 0.01).max(2.0)
         && color_ratio < 0.16
         && (core_w <= 0.5 || core_color_ratio < 0.12)
         && core_very_bright_ratio < 0.16
@@ -5202,6 +5212,39 @@ mod tests {
             }
         }
         assert!(!is_dark_monochrome_icon(&IconPixels { w: sz, h: sz, px: std::sync::Arc::new(wechat_px) }));
+    }
+
+    #[test]
+    fn dark_card_with_small_color_accents_keeps_original_colors() {
+        // 模拟深色终端图标，彩色标记落在旧采样的四列之间。
+        let mut px = vec![0; 128 * 128 * 4];
+        for y in 12..116 {
+            for x in 12..116 {
+                let color = match (x, y) {
+                    (40..=59, 74..=81) => [84, 255, 216, 255],
+                    (80..=91, 40..=51) => [255, 118, 155, 255],
+                    _ => [15, 12, 11, 255],
+                };
+                let offset = (y * 128 + x) * 4;
+                px[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+        let icon = IconPixels { w: 128, h: 128, px: std::sync::Arc::new(px) };
+
+        // 深浅背景允许外轮廓不同，图标内部的实色像素应保持一致。
+        let mut dib = DibTarget::default();
+        assert!(dib.ensure(128, 128));
+        for dark in [false, true] {
+            let mut surface = dib.surface().unwrap();
+            surface.clear(rgb(if dark { 0x252629 } else { 0xF8F9FC }, 1.0));
+            surface.draw_icon_adaptive(&icon, 64.0, 64.0, 128.0, dark, false, 0.0);
+            let pixels = unsafe { std::slice::from_raw_parts(dib.ptr as *const u8, 128 * 128 * 4) };
+            for (src, dst) in icon.px.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+                if src[3] == 255 {
+                    assert_eq!(src, dst, "深色背景={dark}");
+                }
+            }
+        }
     }
 
     #[test]
