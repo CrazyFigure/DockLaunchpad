@@ -4,6 +4,8 @@
 //! `Shell_TrayWnd`（TrayNotifyWnd）与溢出窗口中的托盘按钮；遍历在受控工作线程
 //! 执行。任务栏由 WinDock 隐藏时，后台在遮罩后短暂读取原生托盘。
 
+mod hd;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,13 +88,24 @@ pub fn shelf_icon_pixels(
     app_icons: &crate::dock::icons::IconCache,
     tray_icons: &TrayIconCache,
 ) -> Option<IconPixels> {
-    item.uia_key.as_deref().and_then(|key| tray_icons.get_for_display(key))
-        .or_else(|| tray_icons.get_for_display(&format!("win:{}", item.key)))
-        .or_else(|| tray_icons.get_for_display(&item.key))
-        .or_else(|| {
-            let key = item.app_icon_key.as_deref()?;
-            app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE).map(fit_tray_icon)
-        })
+    let app = item.app_icon_key.as_deref()
+        .and_then(|key| app_icons.pixels(key, crate::dock::icons::DOCK_ICON_SRC_SIZE));
+    let window = tray_icons.get(&format!("win:{}", item.key));
+    // 仍以当前原生帧为准。高清匹配只决定本帧怎么画，绝不写回采样缓存。
+    let native = item.uia_key.as_deref().and_then(|key| tray_icons.get_for_display(key));
+    let from_window = native.is_none() && window.is_some();
+    let Some(shown) = native.or_else(|| window.clone().map(fit_tray_icon))
+        .or_else(|| tray_icons.get_for_display(&item.key)) else {
+        return app.map(fit_tray_icon);
+    };
+    if shown.w.max(shown.h) < 64 && shown.w.min(shown.h) >= 8 {
+        let padded = from_window && window.as_ref().is_some_and(|p| p.w >= shown.w * 2 && p.h >= shown.h * 2);
+        let candidate = if from_window { None } else { window };
+        if let Some(hd) = tray_icons.hd.lookup(tray_icons.notify_window, item, shown.clone(), padded, app, candidate) {
+            return Some(hd);
+        }
+    }
+    Some(shown)
 }
 
 /// 快照、窗口和应用资源可能保留不同宽度的透明边。只在绘制时对齐实时采样的可见范围，
@@ -2766,6 +2779,8 @@ const OVERFLOW_REUSE_BACKOFF: Duration = Duration::from_secs(6);
 pub struct TrayIconCache {
     /// 主窗口接收异步像素更新通知，未绑定的缓存可用于单测和初始视图。
     notify_window: isize,
+    /// 高清候选和逐帧匹配结果独立于提醒、注册表及实时采样。
+    hd: hd::DisplayCache,
     inner: std::sync::Mutex<std::collections::HashMap<String, (IconPixels, u64, u64, IconSource)>>,
     bytes: std::sync::atomic::AtomicUsize,
     registrations: Mutex<Option<(u32, u64, Option<Instant>, Arc<[Registration]>)>>,
@@ -2802,6 +2817,7 @@ impl Default for TrayIconCache {
     fn default() -> Self {
         Self {
             notify_window: 0,
+            hd: Default::default(),
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
             bytes: std::sync::atomic::AtomicUsize::new(0),
             registrations: Default::default(),
@@ -3330,7 +3346,7 @@ pub fn capture_window_live_icon(hwnd: HWND) -> Option<IconPixels> {
         let Ok(copied) = CopyIcon(hicon) else {
             return None;
         };
-        crate::dock::icons::hicon_to_pixels(copied, 32)
+        crate::dock::icons::window_icon_pixels(copied)
     }
 }
 

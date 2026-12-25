@@ -779,7 +779,17 @@ fn hicon_to_straight_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
 /// HICON → 预乘 BGRA 正方形像素（托盘/窗口实时图标使用）。
 pub fn hicon_to_pixels(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, size: u32) -> Option<IconPixels> {
     let (raw, rw, rh) = hicon_to_straight_bgra(hicon, size)?;
-    let target = size.clamp(16, 256);
+    convert_icon_pixels(raw, rw, rh, size.clamp(16, 256))
+}
+
+/// 窗口图标可能只有中心一小块有效。保留原生分辨率，避免在托盘裁边前丢失细节。
+pub fn window_icon_pixels(hicon: HICON) -> Option<IconPixels> {
+    let (raw, w, h) = hicon_to_straight_bgra(hicon, 32)?;
+    convert_icon_pixels(raw, w, h, w.max(h).min(128))
+}
+
+/// 将窗口和资源图标统一转换为绘制器使用的预乘格式。
+fn convert_icon_pixels(raw: Vec<u8>, rw: u32, rh: u32, target: u32) -> Option<IconPixels> {
     if rw == target && rh == target {
         let mut px = raw;
         let is_straight = detect_straight_alpha(&px);
