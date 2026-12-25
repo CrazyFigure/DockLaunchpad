@@ -94,14 +94,14 @@ pub fn shelf_icon_pixels(
     // 仍以当前原生帧为准。高清匹配只决定本帧怎么画，绝不写回采样缓存。
     let native = item.uia_key.as_deref().and_then(|key| tray_icons.display_sample(key));
     let from_window = native.is_none() && window.is_some();
-    let Some((shown, capture)) = native.or_else(|| window.clone().map(|p| (fit_tray_icon(p), None)))
+    let Some((shown, capture, snapshot)) = native.or_else(|| window.clone().map(|p| (fit_tray_icon(p), None, None)))
         .or_else(|| tray_icons.display_sample(&item.key)) else {
         return app.map(fit_tray_icon);
     };
     if shown.w.max(shown.h) < 64 && shown.w.min(shown.h) >= 8 {
         let padded = from_window && window.as_ref().is_some_and(|p| p.w >= shown.w * 2 && p.h >= shown.h * 2);
         let candidate = if from_window { None } else { window };
-        if let Some(hd) = tray_icons.hd.lookup(tray_icons.notify_window, item, shown.clone(), padded, app, candidate, capture) {
+        if let Some(hd) = tray_icons.hd.lookup(tray_icons.notify_window, item, shown.clone(), padded, app, candidate, capture, snapshot) {
             return Some(hd);
         }
     }
@@ -2781,11 +2781,14 @@ struct CachedTrayIcon {
     hash: u64,
     source: IconSource,
     capture: Option<IconPixels>,
+    /// 刷新为实时帧后仍保留未裁边的原生快照，只在实时画面核对成功时使用。
+    snapshot: Option<IconPixels>,
 }
 
 impl CachedTrayIcon {
     fn cost(&self) -> usize {
-        self.icon.px.len() + self.capture.as_ref().map_or(0, |raw| raw.px.len()) + 64
+        self.icon.px.len() + self.capture.as_ref().map_or(0, |raw| raw.px.len())
+            + self.snapshot.as_ref().map_or(0, |p| p.px.len()) + 64
     }
 }
 
@@ -2993,6 +2996,9 @@ impl TrayIconCache {
             attention.clear(&key);
             if let Some(entry) = map.get_mut(&key) {
                 entry.source = IconSource::Registry;
+                if let Some(snapshot) = entry.snapshot.take() {
+                    self.bytes.fetch_sub(snapshot.px.len(), Ordering::SeqCst);
+                }
             }
             // 已退出的图标不会再来写入，派生状态必须一并丢弃，否则随历史图标无限增长。
             self.forget_key(&key);
@@ -3064,17 +3070,25 @@ impl TrayIconCache {
             // 稳定性计数也要覆盖像素未变的重复抓图。
             self.note_live_frame(key, hash);
         }
+        let mut snapshot = None;
         if let Some(cur) = current {
             if cur.hash == hash && cur.capture.is_some() == capture.is_some() {
                 cur.generation = generation;
                 cur.source = source;
                 return false;
             }
+            if source == IconSource::Live {
+                snapshot = if cur.source == IconSource::Registry && cur.capture.is_none() {
+                    Some(cur.icon.clone())
+                } else {
+                    cur.snapshot.clone()
+                };
+            }
         }
         if source == IconSource::Registry {
             self.note_registry_baseline(key, &px);
         }
-        let entry = CachedTrayIcon { icon: px, generation, hash, source, capture };
+        let entry = CachedTrayIcon { icon: px, generation, hash, source, capture, snapshot };
         let cost = entry.cost();
         if let Some(old) = map.insert(key.to_string(), entry) {
             let _ = self.bytes.fetch_sub(old.cost(), Ordering::SeqCst);
@@ -3236,14 +3250,14 @@ impl TrayIconCache {
 
     /// 同一次读取取得来源和像素。实时帧已经裁边居中，直接复用，其他来源在锁外处理。
     pub(super) fn get_for_display(&self, key: &str) -> Option<IconPixels> {
-        self.display_sample(key).map(|(icon, _)| icon)
+        self.display_sample(key).map(|(icon, _, _)| icon)
     }
 
     /// 同锁取得当前帧和匹配依据，防止刷新期间将旧截图用于新状态。
-    fn display_sample(&self, key: &str) -> Option<(IconPixels, Option<IconPixels>)> {
-        let (icon, source, capture) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
-            .map(|entry| (entry.icon.clone(), entry.source, entry.capture.clone()))?;
-        Some(if source == IconSource::Live { (icon, capture) } else { (fit_tray_icon(icon), None) })
+    fn display_sample(&self, key: &str) -> Option<(IconPixels, Option<IconPixels>, Option<IconPixels>)> {
+        let (icon, source, capture, snapshot) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+            .map(|entry| (entry.icon.clone(), entry.source, entry.capture.clone(), entry.snapshot.clone()))?;
+        Some(if source == IconSource::Live { (icon, capture, snapshot) } else { (fit_tray_icon(icon), None, None) })
     }
 
     /// 提醒视觉状态：处于提醒态时返回当前相位，供渲染层叠加强调色角标。

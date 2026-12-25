@@ -1,4 +1,5 @@
 //! 托盘高清资源只用于显示。后台按应用收集候选，按当前帧匹配，失败时继续画原图。
+mod electron;
 use super::*;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -8,7 +9,7 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW;
 
-// 工作队列和历史状态均有上限，防止动画帧持续积压。大小图资源最多约 9 MiB。
+// 工作队列和历史状态均有上限，防止动画帧持续积压。大小图资源最多约 12 MiB。
 const HISTORY: usize = 96;
 const GROUPS: usize = 12;
 const RESOURCE_SIZE: i32 = 96;
@@ -26,6 +27,7 @@ struct Request {
     pid: u32,
     frame: IconPixels,
     capture: Option<IconPixels>,
+    snapshot: Option<IconPixels>,
     padded: bool,
     app: Option<IconPixels>,
     window: Option<IconPixels>,
@@ -60,6 +62,7 @@ impl DisplayCache {
         app: Option<IconPixels>,
         window: Option<IconPixels>,
         capture: Option<IconPixels>,
+        snapshot: Option<IconPixels>,
     ) -> Option<IconPixels> {
         if target == 0 {
             return None;
@@ -82,6 +85,7 @@ impl DisplayCache {
                 && r.exe == exe
                 && r.padded == padded
                 && r.capture.is_some() == capture.is_some()
+                && same_source(&snapshot, &r.snapshot)
                 && same_source(&app, &r.app)
                 && same_source(&window, &r.window)
                 && same(&frame, &r.frame)
@@ -126,6 +130,7 @@ impl DisplayCache {
             pid,
             frame,
             capture,
+            snapshot,
             padded,
             app,
             window,
@@ -208,6 +213,7 @@ impl Resources {
     /// Explorer 常用独立绘制的小图。核对原生尺寸，避免把高清图缩小后误判为不同图案。
     fn match_small(&mut self, r: &Request) -> SmallMatch {
         let mut result = None;
+        let mut common: Option<&IconPixels> = None;
         let Some(groups) = self.groups(r) else {
             return SmallMatch::Missing;
         };
@@ -217,12 +223,44 @@ impl Resources {
             }
             if group.small.iter().any(|small| match &r.capture {
                 Some(raw) => matches_capture(raw, small),
-                None => same(&r.frame, &fit_tray_icon(small.clone())),
-            }) {
-                if result.as_ref().is_some_and(|prev| !same(prev, &group.high)) {
-                    return SmallMatch::Ambiguous;
+                None => {
+                    let reference = fit_tray_icon(crate::dock::icons::defringe_white_matte_edges(
+                        small.clone(),
+                    ));
+                    // PNG 经 Shell 与 GDI 两次预乘可能有少量舍入误差，逐通道限制差异。
+                    reference.w == r.frame.w
+                        && reference.h == r.frame.h
+                        && reference
+                            .px
+                            .iter()
+                            .zip(r.frame.px.iter())
+                            .all(|(a, b)| a.abs_diff(*b) <= 4)
                 }
+            }) {
+                // 同一套图标可能只有其中一份提供 96px 原图。若双方的 64px 图逐字节相同，
+                // 直接使用共同版本，避免将系统缩放差异误认为不同状态。
+                let medium = group.small.iter().find(|p| p.w == 64);
+                if result.as_ref().is_some_and(|prev| !same(prev, &group.high)) {
+                    let Some((a, b)) = common.zip(medium).filter(|(a, b)| same(a, b)) else {
+                        return SmallMatch::Ambiguous;
+                    };
+                    result = Some(fit_tray_icon(a.clone()));
+                    common = Some(b);
+                    continue;
+                }
+                common = medium;
                 result = Some(group.high.clone());
+            }
+        }
+        // 部分程序只向 Shell 提供高清状态图。先验证当前截图，绝不能用旧快照覆盖新消息。
+        if result.is_none() {
+            if let (Some(raw), Some(snapshot)) = (&r.capture, &r.snapshot) {
+                if snapshot.w >= r.frame.w
+                    && snapshot.w == snapshot.h
+                    && matches_capture(raw, snapshot)
+                {
+                    result = Some(fit_tray_icon(snapshot.clone()));
+                }
             }
         }
         result.map_or(SmallMatch::Missing, SmallMatch::Unique)
@@ -291,13 +329,81 @@ fn modules(exe: &str, pid: u32) -> Vec<String> {
     paths
 }
 
+/// Electron、Flutter 和原生应用常把状态图标单独分发。只查固定资源目录，
+/// 不递归遍历用户目录，不跟随链接，优先读取名称包含 tray 的图标。
+fn icon_files(exe: &str) -> Vec<String> {
+    let Some(root) = Path::new(exe).parent() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for dir in [
+        "resources",
+        "resources/icons",
+        "data/flutter_assets/assets/images",
+        "data/flutter_assets/assets/icons",
+        "assets/icons",
+        "icons",
+        "",
+    ] {
+        let folder = root.join(dir);
+        if folder.is_symlink() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for file in entries.take(256).flatten() {
+            let path = file.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"))
+                && file.file_type().is_ok_and(|ty| ty.is_file())
+                && file
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() <= 4 * 1024 * 1024)
+            {
+                files.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort_by_cached_key(|path| !path.to_ascii_lowercase().contains("tray"));
+    files.truncate(8);
+    files
+}
+
+/// Explorer 托管的系统图标没有独立 EXE，只检查系统通知区组件，仍需逐像素确认。
+fn system_files() -> Vec<String> {
+    let mut dir = [0u16; 260];
+    let n =
+        unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut dir)) }
+            as usize;
+    if n == 0 || n >= dir.len() {
+        return Vec::new();
+    }
+    let root = String::from_utf16_lossy(&dir[..n]);
+    ["bthprops.cpl", "hotplug.dll", "stobject.dll"]
+        .into_iter()
+        .map(|name| format!("{root}\\{name}"))
+        .collect()
+}
+
 /// 按图标组提取多个状态。所有返回的 HICON 均由转换函数接管并销毁。
 fn extract(exe: &str, pid: u32) -> Vec<Group> {
     let mut icons = Vec::new();
-    if !Path::new(exe).is_absolute() || exe.starts_with(r"\\") {
+    let paths = if exe.is_empty() {
+        system_files()
+    } else if !Path::new(exe).is_absolute() || exe.starts_with(r"\\") {
         return icons;
-    }
-    for path in std::iter::once(exe.to_owned()).chain(modules(exe, pid)) {
+    } else {
+        if let Some(pair) = Path::new(exe).parent().and_then(electron::tray_pair) {
+            icons.push(pair);
+        }
+        std::iter::once(exe.to_owned())
+            .chain(icon_files(exe))
+            .chain(modules(exe, pid))
+            .collect()
+    };
+    for path in paths {
         let mut file = [0u16; 260];
         let name = path.encode_utf16().collect::<Vec<_>>();
         if name.len() >= file.len() {
@@ -323,7 +429,7 @@ fn extract(exe: &str, pid: u32) -> Vec<Group> {
         {
             if let Some(icon) = crate::dock::icons::hicon_to_pixels(handle, RESOURCE_SIZE as u32) {
                 // 按原始索引提取，某组缺图时不能让后面的组错位。
-                let small = [16, 32]
+                let small = [16, 32, 64]
                     .into_iter()
                     .filter_map(|size| {
                         let mut one = [HICON::default()];
@@ -341,7 +447,7 @@ fn extract(exe: &str, pid: u32) -> Vec<Group> {
                         if one[0].is_invalid() {
                             return None;
                         }
-                        crate::dock::icons::hicon_to_pixels(one[0], size as u32)
+                        crate::dock::icons::hicon_reference_pixels(one[0], size as u32)
                     })
                     .collect();
                 icons.push(Group {
@@ -508,10 +614,80 @@ mod tests {
             pid: 1,
             frame,
             capture: None,
+            snapshot: None,
             padded: false,
             app: None,
             window: None,
         })
+    }
+
+    #[test]
+    fn identical_medium_resource_resolves_different_high_resampling() {
+        let mut resources = Resources::default();
+        let low = solid(32, [12, 22, 32, 255]);
+        let medium = solid(64, [12, 22, 32, 255]);
+        let variants = vec![low.clone(), medium.clone()];
+        resources.0.push_back((
+            "test".into(),
+            1,
+            vec![
+                Group {
+                    high: solid(96, [13, 22, 32, 255]),
+                    small: variants.clone(),
+                },
+                Group {
+                    high: solid(96, [12, 22, 32, 255]),
+                    small: variants,
+                },
+            ],
+        ));
+        let req = request(low);
+        assert!(matches!(resources.match_small(&req),SmallMatch::Unique(p) if same(&p,&medium)));
+        resources.0.front_mut().unwrap().2[1].small[1] = solid(64, [200, 200, 200, 255]);
+        assert!(matches!(resources.match_small(&req), SmallMatch::Ambiguous));
+    }
+
+    #[test]
+    fn original_snapshot_requires_live_confirmation_after_each_refresh() {
+        // 使用带竖纹的图案，纯色块会被实时采样过滤为任务栏背景。
+        let mut snapshot = solid(64, [30, 70, 90, 255]);
+        for (i, pixel) in Arc::make_mut(&mut snapshot.px)
+            .chunks_exact_mut(4)
+            .enumerate()
+        {
+            if i % 16 < 8 {
+                pixel[1] = 150;
+            }
+        }
+        let scaled = normalize_square(&snapshot, 32).unwrap();
+        let mut raw = solid(34, [210, 210, 210, 255]);
+        for y in 1..33 {
+            for x in 1..33 {
+                let i = (y * 34 + x) * 4;
+                let j = ((y - 1) * 32 + x - 1) * 4;
+                Arc::make_mut(&mut raw.px)[i..i + 4].copy_from_slice(&scaled.px[j..j + 4]);
+            }
+        }
+        let cache = TrayIconCache::default();
+        cache.insert_if_changed("tray:1", snapshot.clone(), 1);
+        let mut resources = Resources::default();
+        for generation in 2..=4 {
+            // 模拟收到一枚角标再恢复，原快照不能代替变化中的实时帧。
+            let i = (17 * 34 + 17) * 4;
+            Arc::make_mut(&mut raw.px)[i] = if generation == 3 { 230 } else { 30 };
+            let (frame, capture) = tray_sample(raw.clone()).unwrap();
+            cache.insert_with_source("tray:1", frame, generation, IconSource::Live, capture);
+            let (shown, cap, snap) = cache.display_sample("tray:1").unwrap();
+            let mut req = request(shown);
+            let q = Arc::get_mut(&mut req).unwrap();
+            q.capture = cap;
+            q.snapshot = snap;
+            assert_eq!(
+                matches!(resources.match_small(&req), SmallMatch::Unique(_)),
+                generation != 3
+            );
+            assert!(cache.has_live_sample("tray:1", generation));
+        }
     }
 
     #[test]

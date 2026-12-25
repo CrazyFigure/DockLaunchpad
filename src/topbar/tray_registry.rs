@@ -436,7 +436,7 @@ fn active_rect(hwnd: HWND, uid: u32, guid: GUID) -> Option<RECT> {
 }
 
 /// 使用 Windows 保存的真实托盘图像。只解码有尺寸上限的 PNG，并保存预乘透明像素。
-fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixels> {
+pub(super) fn decode_snapshot(factory: &IWICImagingFactory, data: &[u8]) -> Option<IconPixels> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }

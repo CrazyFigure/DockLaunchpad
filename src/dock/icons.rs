@@ -778,6 +778,11 @@ fn hicon_to_straight_bgra(hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
 
 /// HICON → 预乘 BGRA 正方形像素（托盘/窗口实时图标使用）。
 pub fn hicon_to_pixels(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, size: u32) -> Option<IconPixels> {
+    hicon_reference_pixels(hicon, size).map(defringe_white_matte_edges)
+}
+
+/// 核对 Explorer 的原始画面时必须保留半透明边缘，去白边仅用于最终显示。
+pub fn hicon_reference_pixels(hicon: HICON, size: u32) -> Option<IconPixels> {
     let (raw, rw, rh) = hicon_to_straight_bgra(hicon, size)?;
     convert_icon_pixels(raw, rw, rh, size.clamp(16, 256))
 }
@@ -785,7 +790,7 @@ pub fn hicon_to_pixels(hicon: windows::Win32::UI::WindowsAndMessaging::HICON, si
 /// 窗口图标可能只有中心一小块有效。保留原生分辨率，避免在托盘裁边前丢失细节。
 pub fn window_icon_pixels(hicon: HICON) -> Option<IconPixels> {
     let (raw, w, h) = hicon_to_straight_bgra(hicon, 32)?;
-    convert_icon_pixels(raw, w, h, w.max(h).min(128))
+    convert_icon_pixels(raw, w, h, w.max(h).min(128)).map(defringe_white_matte_edges)
 }
 
 /// 将窗口和资源图标统一转换为绘制器使用的预乘格式。
@@ -805,7 +810,7 @@ fn convert_icon_pixels(raw: Vec<u8>, rw: u32, rh: u32, target: u32) -> Option<Ic
                 p[2] = p[2].min(p[3]);
             }
         }
-        return Some(defringe_white_matte_edges(IconPixels { w: rw, h: rh, px: Arc::new(px) }));
+        return Some(IconPixels { w: rw, h: rh, px: Arc::new(px) });
     }
     let premul = to_premul_f32(&raw);
     let mut out = vec![0u8; (target * target * 4) as usize];
@@ -824,7 +829,7 @@ fn convert_icon_pixels(raw: Vec<u8>, rw: u32, rh: u32, target: u32) -> Option<Ic
             out[oi + 3] = ai;
         }
     }
-    Some(defringe_white_matte_edges(IconPixels { w: target, h: target, px: Arc::new(out) }))
+    Some(IconPixels { w: target, h: target, px: Arc::new(out) })
 }
 
 /// 保留屏幕原始 BGRA，托盘采样统一在核对高清资源前生成去背景副本。
