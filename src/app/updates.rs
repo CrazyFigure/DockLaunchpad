@@ -7,11 +7,17 @@ use std::time::{Duration, Instant};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use super::App;
+use crate::config::{General, AUTO_UPDATE_RETRY_SECS, AUTO_UPDATE_STARTUP_DELAY_MS};
 use crate::update::{self, CheckResult, UpdateBundle, WorkerEvent};
 
-const STARTUP_DELAY: Duration = Duration::from_secs(10);
-const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
-const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const STARTUP_DELAY: Duration = Duration::from_millis(AUTO_UPDATE_STARTUP_DELAY_MS as u64);
+const RETRY_INTERVAL: Duration = Duration::from_secs(AUTO_UPDATE_RETRY_SECS);
+
+/// 首次检查和失败重试使用固定时间，正常周期从上次完成时按当前档位计算。
+enum CheckSchedule {
+    At(Instant),
+    AfterSuccess(Instant),
+}
 
 /// 只有自动检查的可用结果会触发居中更新弹窗。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,7 +38,7 @@ pub struct UpdateState {
     pub(super) pending_install: Option<std::path::PathBuf>,
     activity: Activity,
     worker: Option<Receiver<WorkerEvent>>,
-    next_check: Instant,
+    next_check: CheckSchedule,
     prompted_versions: HashSet<String>,
     /// 启动台全屏遮罩可见期间暂缓弹出，收起后立即补弹。
     pending_popup: Option<UpdateBundle>,
@@ -49,7 +55,7 @@ impl UpdateState {
             pending_install: None,
             activity: Activity::Idle,
             worker: None,
-            next_check: now + STARTUP_DELAY,
+            next_check: CheckSchedule::At(now + STARTUP_DELAY),
             prompted_versions: HashSet::new(),
             pending_popup: None,
         }
@@ -68,16 +74,23 @@ impl UpdateState {
         matches!(self.activity, Activity::ManualCheck | Activity::Downloading)
     }
 
-    fn auto_check_due(&self, enabled: bool, now: Instant) -> bool {
-        enabled && self.activity == Activity::Idle && now >= self.next_check
+    /// 修改周期立即生效，其他设置的变动不会重置计时。
+    fn auto_check_due(&self, general: &General, now: Instant) -> bool {
+        if !general.auto_check_update || self.activity != Activity::Idle {
+            return false;
+        }
+        let due = match self.next_check {
+            CheckSchedule::At(at) => at,
+            CheckSchedule::AfterSuccess(last) => last + Duration::from_secs(general.update_interval_secs()),
+        };
+        now >= due
     }
 
     fn schedule_after_check(&mut self, now: Instant, result: &CheckResult) {
-        self.next_check = now
-            + match result {
-                CheckResult::Failed(_) => RETRY_INTERVAL,
-                CheckResult::Latest(_) | CheckResult::Available(_) => CHECK_INTERVAL,
-            };
+        self.next_check = match result {
+            CheckResult::Failed(_) => CheckSchedule::At(now + RETRY_INTERVAL),
+            CheckResult::Latest(_) | CheckResult::Available(_) => CheckSchedule::AfterSuccess(now),
+        };
     }
 
     pub fn sync_enabled(&mut self, enabled: bool) {
@@ -119,7 +132,7 @@ impl App {
         if !self.exiting
             && self
                 .update
-                .auto_check_due(self.config.general.auto_check_update, Instant::now())
+                .auto_check_due(&self.config.general, Instant::now())
         {
             self.start_update_check(Activity::AutomaticCheck);
         }
@@ -167,7 +180,7 @@ impl App {
     }
 
     pub fn sync_manual_update_result(&mut self, bundle: Option<UpdateBundle>) {
-        self.update.next_check = Instant::now() + CHECK_INTERVAL;
+        self.update.next_check = CheckSchedule::AfterSuccess(Instant::now());
         match bundle {
             Some(b) => {
                 self.update.prompted_versions.insert(b.version.clone());
@@ -201,7 +214,7 @@ impl App {
         }
         let ver = bundle.version.clone();
         if !update::dialog::open(self, bundle) {
-            self.update.next_check = Instant::now() + RETRY_INTERVAL;
+            self.update.next_check = CheckSchedule::At(Instant::now() + RETRY_INTERVAL);
         } else {
             self.update.prompted_versions.insert(ver);
         }
@@ -210,7 +223,7 @@ impl App {
     fn start_available_update(&mut self) {
         self.update.worker = None;
         self.update.activity = Activity::Idle;
-        self.update.next_check = Instant::now() + CHECK_INTERVAL;
+        self.update.next_check = CheckSchedule::AfterSuccess(Instant::now());
         self.install_available_update();
     }
 
@@ -284,7 +297,7 @@ impl App {
                     } else if update::dialog::open(self, (*bundle).clone()) {
                         self.update.prompted_versions.insert(version);
                     } else {
-                        self.update.next_check = Instant::now() + RETRY_INTERVAL;
+                        self.update.next_check = CheckSchedule::At(Instant::now() + RETRY_INTERVAL);
                     }
                 }
                 self.update.bundle = Some(bundle);
@@ -341,35 +354,46 @@ mod tests {
 
     #[test]
     fn failed_check_retries_early_and_success_restores_normal_interval() {
+        let general = General::default();
+        let disabled = General { auto_check_update: false, ..general.clone() };
         let now = Instant::now();
         let mut state = UpdateState::new(now);
         let retry = now + Duration::from_secs(300);
         state.schedule_after_check(now, &CheckResult::Failed("网络不可用".into()));
-        assert!(!state.auto_check_due(true, retry - Duration::from_secs(1)));
-        assert!(!state.auto_check_due(false, retry));
-        assert!(state.auto_check_due(true, retry));
+        assert!(!state.auto_check_due(&general, retry - Duration::from_secs(1)));
+        assert!(!state.auto_check_due(&disabled, retry));
+        assert!(state.auto_check_due(&general, retry));
         state.schedule_after_check(retry, &CheckResult::Latest(crate::update::Channel::GitHub));
-        assert!(!state.auto_check_due(true, retry + RETRY_INTERVAL));
-        let regular = retry + Duration::from_secs(30 * 60);
-        assert!(!state.auto_check_due(true, regular - Duration::from_secs(1)));
-        assert!(state.auto_check_due(true, regular));
+        assert!(!state.auto_check_due(&general, retry + RETRY_INTERVAL));
+        let regular = retry + Duration::from_secs(10 * 60);
+        assert!(!state.auto_check_due(&general, regular - Duration::from_secs(1)));
+        assert!(state.auto_check_due(&general, regular));
+        // 切换长短周期后，仍以最近一次检测完成时间为基准。
+        let mut changed = general;
+        changed.auto_update_interval_secs = 86400;
+        assert!(!state.auto_check_due(&changed, regular));
+        assert!(state.auto_check_due(&changed, retry + Duration::from_secs(86400)));
+        changed.auto_update_interval_secs = 300;
+        assert!(state.auto_check_due(&changed, retry + Duration::from_secs(300)));
     }
 
     #[test]
     fn automatic_check_waits_for_startup_and_suspends_while_busy_or_disabled() {
+        let general = General::default();
+        let disabled = General { auto_check_update: false, ..general.clone() };
         let now = Instant::now();
         let mut state = UpdateState::new(now);
         let first_check = now + STARTUP_DELAY;
-        assert!(!state.auto_check_due(true, first_check - Duration::from_secs(1)));
-        assert!(!state.auto_check_due(false, first_check));
-        assert!(state.auto_check_due(true, first_check));
+        assert!(!state.auto_check_due(&general, first_check - Duration::from_secs(1)));
+        assert!(!state.auto_check_due(&disabled, first_check));
+        assert!(state.auto_check_due(&general, first_check));
         for activity in [
             Activity::AutomaticCheck,
             Activity::ManualCheck,
             Activity::Downloading,
         ] {
             state.activity = activity;
-            assert!(!state.auto_check_due(true, first_check));
+            assert!(!state.auto_check_due(&general, first_check));
         }
     }
 }

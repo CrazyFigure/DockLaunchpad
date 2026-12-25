@@ -169,7 +169,6 @@ enum Hit {
     ScrollBar(ScrollBarKind),
     // 关于
     UpdateBtn,
-    UpdateToggle,
     Version(usize),
     Link(u8),
 }
@@ -390,8 +389,6 @@ struct AboutLayout {
     hero: RECT,
     update: RECT,
     btn: RECT,
-    auto_row: RECT,
-    auto_toggle: RECT,
     links: [Option<RECT>; 3],
     log: RECT,
     log_view: RECT,
@@ -1348,8 +1345,8 @@ impl Dlg {
             about.hero = band(0.0, 96.0);
             about.update = band(106.0, 212.0);
             about.btn = rc(about.update.right - p(16.0) - p(124.0), about.update.top + p(14.0), about.update.right - p(16.0), about.update.top + p(50.0));
-            about.auto_row = rc(about.update.left, about.update.top + p(64.0), about.update.right, about.update.bottom);
-            about.auto_toggle = rc(about.update.right - p(16.0) - p(44.0), about.auto_row.top + (p(48.0) - p(24.0)) / 2, about.update.right - p(16.0), about.auto_row.top + (p(48.0) + p(24.0)) / 2);
+            // 关于页唯一的标准设置行嵌在更新卡片内，复用通用页的分段控件。
+            rows[0] = rc(about.update.left, about.update.top + p(64.0), about.update.right, about.update.bottom);
             let lw = p(120.0);
             let ly = about.update.bottom + p(10.0);
             for (i, slot) in about.links.iter_mut().enumerate() {
@@ -1526,7 +1523,7 @@ impl Dlg {
                 return Hit::Nav(NAV[i].0);
             }
         }
-        if self.page == Page::About {
+        if self.page == Page::About && !inside(&l.rows[0], x, y) {
             return self.about_hit(l, dc, x, y);
         }
         if self.page == Page::IconManager {
@@ -1644,9 +1641,6 @@ impl Dlg {
         if inside(&a.btn, x, y) {
             return Hit::UpdateBtn;
         }
-        if inside(&a.auto_toggle, x, y) || inside(&a.auto_row, x, y) {
-            return Hit::UpdateToggle;
-        }
         for (i, r) in a.links.iter().enumerate() {
             if r.map(|r| inside(&r, x, y)).unwrap_or(false) {
                 return Hit::Link(i as u8);
@@ -1711,7 +1705,9 @@ impl Dlg {
         v.extend(NAV.iter().map(|(p, _)| Hit::Nav(*p)));
         if self.page == Page::About {
             v.push(Hit::UpdateBtn);
-            v.push(Hit::UpdateToggle);
+            if let Some((cur, _)) = Field::AutoCheckUpdate.get_choice(&app.config) {
+                v.push(Hit::Choice(Field::AutoCheckUpdate, cur));
+            }
             v.extend((0..3).map(Hit::Link));
             let n = update::bundled_notes().len().min(10);
             v.extend((0..n).map(Hit::Version));
@@ -1858,7 +1854,7 @@ impl Dlg {
                 }
             }
             Hit::UpdateBtn => (l.about.btn, "优先检测 GitHub，失败时回退腾讯云 CNB；安装包经 Ed25519 验签后静默安装".to_string()),
-            Hit::UpdateToggle => (l.about.auto_toggle, Field::AutoCheckUpdate.tip().to_string()),
+
             Hit::Link(2) => (l.about.links[2].unwrap_or(l.content), "打开配置、图标缓存与运行日志所在目录".to_string()),
             _ => return None,
         })
@@ -2124,11 +2120,6 @@ impl Dlg {
                 // 交由主窗口处理，安装退出时可安全销毁当前设置窗口。
                 let _ = PostMessageW(app.hwnd, update::WM_APP_UPDATE_REQUEST, WPARAM(0), LPARAM(0));
             },
-            Hit::UpdateToggle => {
-                let v = !app.config.general.auto_check_update;
-                Field::AutoCheckUpdate.set_bool(&mut app.config, v);
-                self.commit(app, false, true);
-            }
             Hit::Version(i) => {
                 if let Some(n) = update::bundled_notes().get(i) {
                     if !self.update.expanded.remove(&n.version) {
@@ -2434,7 +2425,7 @@ fn with_gdi_clip(sf: &mut Surface, dc: HDC, clip: RECT, f: impl FnOnce(&mut Surf
 
 fn focus_ring(dlg: &Dlg, sf: &mut Surface, hit: Hit, r: RECT, s: f32) {
     if dlg.focus_from_keyboard && dlg.focus == Some(hit) && r.right > r.left && r.bottom > r.top {
-        let rad = if matches!(hit, Hit::Toggle(_) | Hit::Startup | Hit::UpdateToggle) {
+        let rad = if matches!(hit, Hit::Toggle(_) | Hit::Startup) {
             (r.bottom - r.top) as f32 * 0.5 + 3.0 * s
         } else {
             9.0 * s
@@ -2805,7 +2796,6 @@ fn paint_row(dlg: &Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC, ri: us
         Row::DockList => paint_dock_list(dlg, app, sf, dc, &g),
         Row::TrayList => paint_tray_list(dlg, app, sf, dc, &g),
         Row::Exclude => paint_exclude(dlg, &app.config, sf, dc, &g),
-        Row::About => {}
     }
 }
 
@@ -3285,13 +3275,9 @@ fn paint_about(dlg: &mut Dlg, app: &App, l: &Layout, sf: &mut Surface, dc: HDC) 
         draw_button(sf, dc, &a.btn, if u.bundle.is_some() { "一键更新" } else { "检测更新" }, dlg.font_btn, BtnStyle::Primary, dlg.hover == Hit::UpdateBtn, dlg.pressed == Hit::UpdateBtn, s);
     }
     focus_ring(dlg, sf, Hit::UpdateBtn, a.btn, s);
-    sf.fill_rect(&rc(a.update.left + px(16.0), a.auto_row.top, a.update.right - px(16.0), a.auto_row.top + 1), sep_color(p));
-    if dlg.hover == Hit::UpdateToggle {
-        sf.fill_rrect(&rc(a.auto_row.left + 1, a.auto_row.top + 1, a.update.right - 1, a.update.bottom - 1), 9.0 * s, p.card_hover);
-    }
-    draw_text(dc, Field::AutoCheckUpdate.title(), dlg.font_body, &rc(a.auto_row.left + px(16.0), a.auto_row.top, a.auto_toggle.left - px(12.0), a.auto_row.bottom), p.text, TextAlign::Left, true, false);
-    draw_toggle(sf, &a.auto_toggle, app.config.general.auto_check_update, dlg.hover == Hit::UpdateToggle, dlg.pressed == Hit::UpdateToggle, s);
-    focus_ring(dlg, sf, Hit::UpdateToggle, a.auto_toggle, s);
+    let divider = l.rows[0].top;
+    sf.fill_rect(&rc(a.update.left + px(16.0), divider, a.update.right - px(16.0), divider + 1), sep_color(p));
+    paint_row(dlg, app, l, sf, dc, 0);
 
     for (i, text) in ["GitHub 仓库", "腾讯云 CNB", "本地配置目录"].iter().enumerate() {
         if let Some(r) = a.links[i] {
@@ -3960,6 +3946,25 @@ mod tests {
             let settings = Settings::open(app).unwrap();
             let hwnd = settings.hwnd();
             let dlg = &mut *settings.dlg;
+            // 两处更新设置均应完整展示，逐档命中并定位提示。
+            for page in [Page::General, Page::About] {
+                dlg.navigate(page, app);
+                let dc = dlg.dc();
+                let layout = dlg.layout(dc, app);
+                let field = Field::AutoCheckUpdate;
+                let ri = dlg.hit_row(Hit::Choice(field, 0)).unwrap();
+                let geom = dlg.geom(dc, app, &layout, ri);
+                assert_eq!(geom.choice.len(), 8);
+                assert!(measure_text(dc, field.title(), dlg.font_body).0 <= geom.label.right - geom.label.left);
+                for (i, r) in geom.choice.iter().enumerate() {
+                    let label = field.get_choice(&app.config).unwrap().1[i].1;
+                    assert!(measure_text(dc, label, dlg.font_sub).0 <= r.right - r.left);
+                    let hit = dlg.hit_test(&layout, dc, app, (r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    assert_eq!(hit, Hit::Choice(field, i));
+                    dlg.update_tip(&layout, app, dc, hit);
+                    assert_eq!(dlg.tip_pending.as_ref().unwrap().1, *r);
+                }
+            }
             dlg.navigate(Page::Dock, app);
             let dc = dlg.dc();
             let layout = dlg.layout(dc, app);
@@ -4195,7 +4200,7 @@ mod tests {
         assert!(pages::rows(Page::General, false).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyRestore))));
         assert!(pages::rows(Page::General, false).iter().any(|r| matches!(r, Row::Hotkey(Field::HotkeyLaunchpad))));
         assert!(pages::rows(Page::Gestures, false).iter().any(|r| matches!(r, Row::GestureCards)));
-        assert_eq!(pages::rows(Page::About, false), vec![Row::About]);
+        assert_eq!(pages::rows(Page::About, false), vec![Row::Choice(Field::AutoCheckUpdate)]);
     }
 
     // 外观设置已合并进通用页，且低频项默认收起在「更多设置」中；展开后全部配置项可见且可重置。

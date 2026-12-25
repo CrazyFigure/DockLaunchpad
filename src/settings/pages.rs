@@ -33,8 +33,6 @@ pub enum Row {
     GestureCards,
     /// 触控板三指手势说明卡片组（4 张）
     TouchpadCards,
-    /// 关于与更新
-    About,
 }
 
 /// 按页面拆分主展示项、默认收起的低频项与底部动作项，保证展示与重置共用同一份定义。
@@ -45,7 +43,7 @@ fn page_parts(page: Page) -> (Vec<Row>, Vec<Row>, Option<Row>) {
                 Row::Section("启动与任务栏"),
                 Row::Startup,
                 Row::Toggle(Field::ElevateAdmin),
-                Row::Toggle(Field::AutoCheckUpdate),
+                Row::Choice(Field::AutoCheckUpdate),
                 Row::Toggle(Field::HideTaskbar),
                 Row::Toggle(Field::TaskbarAutohide),
                 Row::Section("外观"),
@@ -169,7 +167,7 @@ fn page_parts(page: Page) -> (Vec<Row>, Vec<Row>, Option<Row>) {
             Vec::new(),
             Some(Row::Button(9, "恢复本页默认设置")),
         ),
-        Page::About => (vec![Row::About], Vec::new(), None),
+        Page::About => (vec![Row::Choice(Field::AutoCheckUpdate)], Vec::new(), None),
     }
 }
 

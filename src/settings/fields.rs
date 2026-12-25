@@ -127,6 +127,12 @@ const COLOR_SPEED_OPTS: Options = &[("0", "瞬时切换"), ("100", "短过渡"),
 const OPACITY_OPTS: Options = &[("0.55", "通透"), ("0.78", "标准"), ("0.90", "浓郁"), ("1.0", "不透明")];
 const DOCK_RADIUS_OPTS: Options = &[("10", "小"), ("15", "标准"), ("22", "大"), ("30", "胶囊")];
 
+// 周期以秒保存，关闭仅切换原有开关。
+const UPDATE_INTERVAL_OPTS: Options = &[
+    ("300", "5分钟"), ("600", "10分钟"), ("1800", "30分钟"), ("3600", "1小时"),
+    ("21600", "6小时"), ("43200", "12小时"), ("86400", "24小时"), ("0", "关闭"),
+];
+
 // 启动台预设选项
 const LP_ICON_SIZE_OPTS: Options = &[
     ("44", "极小"),
@@ -244,7 +250,7 @@ impl Field {
             Field::HideTaskbar => "启动后隐藏任务栏；退出或异常时由守护进程自动恢复。",
             Field::TaskbarAutohide => "消除最大化窗口底部空白，退出时还原原始状态。",
             Field::ElevateAdmin => "开启后将以管理员权限重启，使任务管理器等提权窗口上的右键手势和热键同样生效。",
-            Field::AutoCheckUpdate => "启动约 10 秒后检查，此后每 30 分钟检查一次。发现新版本时弹出提醒窗口。",
+            Field::AutoCheckUpdate => "启动约 10 秒后首次检查，失败后 5 分钟重试。",
             Field::HotkeyLaunchpad => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyDock => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
             Field::HotkeyTopbar => "点击后按下新组合键（需含 Ctrl/Alt/Win）；Esc 取消，Backspace 恢复默认。",
@@ -296,6 +302,8 @@ impl Field {
                 let ratio = crate::config::roundness_ratio(value.parse().ok()?);
                 format!("半径为图标边长的 {}%", (ratio * 1000.0).round() / 10.0)
             }
+            Field::AutoCheckUpdate if value == "0" => return Some("关闭自动检查，仍可手动检测更新".into()),
+            Field::AutoCheckUpdate => label.to_string(),
             Field::LpScanInterval if value == "0" => "停用定时扫描".to_string(),
             Field::LpIconRebuildInterval if value == "0" => "停用自动重建".to_string(),
             Field::LpScanInterval | Field::LpIconRebuildInterval => format!("{value} 秒"),
@@ -323,7 +331,6 @@ impl Field {
             Field::HideTaskbar => g.hide_taskbar_on_start,
             Field::TaskbarAutohide => g.taskbar_autohide,
             Field::ElevateAdmin => g.elevate_for_admin_windows,
-            Field::AutoCheckUpdate => g.auto_check_update,
             Field::DockEnabled => d.enabled,
             Field::Magnify => d.magnify_enabled,
             Field::ShowLaunchpad => d.show_launchpad,
@@ -382,7 +389,6 @@ impl Field {
             Field::HideTaskbar => c.general.hide_taskbar_on_start = v,
             Field::TaskbarAutohide => c.general.taskbar_autohide = v,
             Field::ElevateAdmin => c.general.elevate_for_admin_windows = v,
-            Field::AutoCheckUpdate => c.general.auto_check_update = v,
             Field::DockEnabled => c.dock.enabled = v,
             Field::Magnify => c.dock.magnify_enabled = v,
             Field::ShowLaunchpad => c.dock.show_launchpad = v,
@@ -432,6 +438,10 @@ impl Field {
     /// (当前索引, 选项)
     pub fn get_choice(&self, c: &Config) -> Option<(usize, Options)> {
         match self {
+            Field::AutoCheckUpdate => {
+                let secs = if c.general.auto_check_update { c.general.update_interval_secs() } else { 0 };
+                return Some((nearest_opt(secs as f32, UPDATE_INTERVAL_OPTS), UPDATE_INTERVAL_OPTS));
+            }
             Field::TriggerEdge => return Some((nearest_opt(c.dock.trigger_edge_px as f32, TRIGGER_EDGE_OPTS), TRIGGER_EDGE_OPTS)),
             Field::ShowDelay => return Some((nearest_opt(c.dock.show_delay_ms as f32, SHOW_DELAY_OPTS), SHOW_DELAY_OPTS)),
             Field::HideDelay => return Some((nearest_opt(c.dock.hide_delay_ms as f32, HIDE_DELAY_OPTS), HIDE_DELAY_OPTS)),
@@ -493,6 +503,14 @@ impl Field {
         let pick = |opts: Options| opts.get(idx).map(|(k, _)| k.to_string());
         let pick_f = |opts: Options| opts.get(idx).and_then(|(k, _)| k.parse::<f32>().ok());
         match self {
+            Field::AutoCheckUpdate => {
+                if let Some(secs) = UPDATE_INTERVAL_OPTS.get(idx).and_then(|(v, _)| v.parse::<u64>().ok()) {
+                    c.general.auto_check_update = secs != 0;
+                    if secs != 0 {
+                        c.general.auto_update_interval_secs = secs;
+                    }
+                }
+            }
             Field::DockDisplayMode => { pick(DISPLAY_DOCK).map(|v| c.dock.display_mode = v); }
             Field::DockHideMode => { pick(HIDE_MODE).map(|v| c.dock.hide_mode = v); }
             Field::TopbarDisplayMode => { pick(DISPLAY_BAR).map(|v| c.topbar.display_mode = v); }
@@ -664,6 +682,24 @@ mod tests {
             assert!(store.save_config(&cfg));
             let loaded = store.load_config();
             assert_eq!((loaded.dock.show_delay_ms, loaded.dock.hide_delay_ms), (0, 800));
+        }
+    }
+
+    /// 旧配置保留开关，新配置逐档保存并重新读取。
+    #[test]
+    fn auto_update_presets_round_trip() {
+        let mut cfg = Config::default();
+        let field = Field::AutoCheckUpdate;
+        for enabled in [true, false] {
+            cfg.general = serde_json::from_value(serde_json::json!({"auto_check_update": enabled})).unwrap();
+            assert_eq!(cfg.general.update_interval_secs(), 600);
+            assert_eq!(field.get_choice(&cfg).unwrap().0, if enabled { 1 } else { 7 });
+        }
+        for (i, &(value, _)) in UPDATE_INTERVAL_OPTS.iter().enumerate() {
+            field.set_choice(&mut cfg, i);
+            cfg.general = serde_json::from_value(serde_json::to_value(&cfg.general).unwrap()).unwrap();
+            assert_eq!(cfg.general.auto_check_update, value != "0");
+            assert_eq!(field.get_choice(&cfg).unwrap().0, i);
         }
     }
 

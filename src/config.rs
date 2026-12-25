@@ -32,8 +32,8 @@ pub const DEFAULT_BOTTOM_OFFSET_DP: i32 = 6;
 
 /// 默认启动后首次自动检测更新延迟（10 秒，避免与启动扫描争抢资源）。
 pub const AUTO_UPDATE_STARTUP_DELAY_MS: u32 = 10_000;
-/// 后台自动检测更新默认周期（30 分钟）。
-pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 30 * 60;
+/// 后台自动检测更新默认周期（10 分钟）。
+pub const AUTO_UPDATE_INTERVAL_SECS: u64 = 10 * 60;
 /// 网络或窗口异常时提前复查，也为启动应用时暂缓的提醒提供下一次机会。
 pub const AUTO_UPDATE_RETRY_SECS: u64 = 5 * 60;
 
@@ -146,6 +146,8 @@ pub struct General {
     pub taskbar_autohide: bool,
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
+    /// 与开关分开存储，旧配置沿用原开关并自动采用 10 分钟周期。
+    pub auto_update_interval_secs: u64,
     /// 是否以管理员权限运行以兼容管理员窗口手势（默认开启）。
     #[serde(default = "default_true")]
     pub elevate_for_admin_windows: bool,
@@ -163,12 +165,23 @@ pub struct General {
     pub startup_initialized: bool,
 }
 
+impl General {
+    /// 手动编辑配置时，未知档位也按默认值显示和调度。
+    pub fn update_interval_secs(&self) -> u64 {
+        match self.auto_update_interval_secs {
+            secs @ (300 | 600 | 1800 | 3600 | 21600 | 43200 | 86400) => secs,
+            _ => AUTO_UPDATE_INTERVAL_SECS,
+        }
+    }
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
             hide_taskbar_on_start: true,
             taskbar_autohide: true,
             auto_check_update: true,
+            auto_update_interval_secs: AUTO_UPDATE_INTERVAL_SECS,
             elevate_for_admin_windows: true,
             admin_default_migrated: true,
             toggle_launchpad_hotkey: "Ctrl+Alt+Shift+A".into(),
