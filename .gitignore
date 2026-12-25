@@ -2,3 +2,5 @@
 /dist
 *.log
 *.tmp
+.idea
+.openidea
