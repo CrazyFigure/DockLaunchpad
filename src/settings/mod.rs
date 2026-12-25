@@ -1776,7 +1776,13 @@ impl Dlg {
                         4 => "强调色：珊瑚红",
                         _ => "强调色：丁香紫",
                     };
-                    (anchor, name.to_string())
+                    // 固定强调色同时显示配置中的十六进制色值。
+                    let color = f.get_choice(cfg)?.1.get(i)?.0;
+                    let text = if color == "system" { name.to_string() } else { format!("{name}  {color}") };
+                    (anchor, text)
+                } else if let Some(text) = f.choice_tip(cfg, i) {
+                    // 按单个档位定位，鼠标横移时提示跟随对应按钮。
+                    (*g.choice.get(i)?, text)
                 } else {
                     let anchor = g.choice.first().zip(g.choice.last()).map(|(a, b)| union(*a, *b)).unwrap_or(g.row);
                     (anchor, f.tip().to_string())
@@ -3945,6 +3951,32 @@ fn handle(dlg: &mut Dlg, app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 在真实设置窗口逐档悬停，核对未选档位、提示锚点和单行显示宽度。
+    #[test]
+    fn preset_tooltips_follow_hovered_buttons() {
+        crate::app::tests::with_test_dock(|app| unsafe {
+            let settings = Settings::open(app).unwrap();
+            let hwnd = settings.hwnd();
+            let dlg = &mut *settings.dlg;
+            dlg.navigate(Page::Dock, app);
+            let dc = dlg.dc();
+            let layout = dlg.layout(dc, app);
+            let ri = dlg.hit_row(Hit::Choice(Field::ShowDelay, 0)).unwrap();
+            let geom = dlg.geom(dc, app, &layout, ri);
+            for (i, rect) in geom.choice.iter().enumerate() {
+                let hit = dlg.hit_test(&layout, dc, app, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                assert_eq!(hit, Hit::Choice(Field::ShowDelay, i));
+                dlg.update_tip(&layout, app, dc, hit);
+                let (_, anchor, text) = dlg.tip_pending.as_ref().unwrap();
+                assert_eq!(anchor, rect);
+                let value = Field::ShowDelay.get_choice(&app.config).unwrap().1[i].0;
+                assert!(text.contains(&format!("（{value} ms）")));
+                assert!(measure_text(dc, text, dlg.font_tip).0 + dlg.px(44.0) <= layout.w);
+            }
+            let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        });
+    }
 
     /// 真实窗口反复切页、展开后关闭，验证输入返回前状态仍有效，分派关闭消息后窗口已销毁。
     #[test]

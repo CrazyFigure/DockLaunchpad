@@ -240,7 +240,7 @@ impl Field {
             Field::HotkeyRestore => "由守护进程监听，主进程卡死或崩溃时也能呼出任务栏。",
             Field::DockHideMode => "智能避让时触底呼出。始终显示时上下等距，顶栏保留桌面背景。",
             Field::TriggerEdge => "屏幕底部可触发 Dock 浮出的边缘高度。",
-            Field::MagnifyRange => "悬停时两侧受波浪影响的图标数量。",
+            Field::MagnifyRange => "从鼠标向两侧计算，距离越远放大越弱。",
             Field::ShowLaunchpad => "在 Dock 栏最左侧展示启动台快捷入口，点击切换启动台覆盖面板。",
             Field::ShowWindowPreview => "悬停在运行中的应用图标上时，显示其打开窗口的实时缩略图。",
             Field::AdaptiveColor => "前台窗口最大化时，顶部栏自动同步其标题栏颜色。",
@@ -266,6 +266,32 @@ impl Field {
             Field::ReduceMotion => "关闭波浪弹簧与显隐滑动动画。",
             _ => "",
         }
+    }
+
+    /// 直接读取悬停档位的配置值，避免提示与写入配置的预设分开维护。
+    pub fn choice_tip(&self, cfg: &Config, index: usize) -> Option<String> {
+        let (_, options) = self.get_choice(cfg)?;
+        let &(value, label) = options.get(index)?;
+        let param = match self {
+            Field::ShowDelay | Field::HideDelay | Field::ColorSpeed => format!("{value} ms"),
+            Field::BottomOffset | Field::IconSize | Field::IconGap | Field::TopbarHeight
+            | Field::DockRadius | Field::LpIconSize => format!("{value} dp"),
+            Field::MagnifyScale => format!("{value} 倍"),
+            Field::MagnifyRange => format!("相邻图标中心距的 {value} 倍"),
+            Field::Opacity => fmt_pct_num(value.parse::<f32>().ok()? * 100.0),
+            // 圆角配置存的是档位编号，按渲染时的半径比例展示。
+            Field::LpRoundness => {
+                let ratio = crate::config::roundness_ratio(value.parse().ok()?);
+                format!("半径为图标边长的 {}%", (ratio * 1000.0).round() / 10.0)
+            }
+            Field::LpScanInterval if value == "0" => "停用定时扫描".to_string(),
+            Field::LpScanInterval => format!("{value} 秒"),
+            Field::TriggerEdge | Field::LpGridCols | Field::LpGridRows => label.to_string(),
+            _ => return None,
+        };
+        // 已标明单位的按钮无需重复显示同一数值。
+        let detail = if label == param { param } else { format!("{label}（{param}）") };
+        Some(format!("{} · {detail}  {}", self.title(), self.tip()).trim_end().to_string())
     }
 
     pub fn is_hotkey(&self) -> bool {
@@ -519,6 +545,24 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 各类参数须与选项同源，圆角要显示半径比例而非内部编号。
+    #[test]
+    fn choice_tips_show_preset_units() {
+        let cfg = Config::default();
+        for (field, index, expected) in [
+            (Field::IconGap, 1, "8 dp"),
+            (Field::MagnifyScale, 1, "1.45 倍"),
+            (Field::MagnifyRange, 2, "中心距的 3.5 倍"),
+            (Field::Opacity, 1, "78%"),
+            (Field::ColorSpeed, 0, "0 ms"),
+            (Field::LpRoundness, 1, "22.5%"),
+            (Field::LpScanInterval, 4, "300 秒"),
+        ] {
+            assert!(field.choice_tip(&cfg, index).unwrap().contains(expected), "{field:?}");
+        }
+        assert!(Field::ShowDelay.choice_tip(&cfg, usize::MAX).is_none());
+    }
 
     #[test]
     fn touchpad_defaults_on_and_resets_independently() {
