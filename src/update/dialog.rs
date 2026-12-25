@@ -80,6 +80,19 @@ enum DialogState {
 }
 
 impl DialogState {
+    /// 首次展示和刷新都以新包初始化日志、下载进度和错误提示。
+    fn available(bundle: UpdateBundle) -> Self {
+        Self::Available {
+            bundle,
+            changelog: ChangelogView::default(),
+            pending: None,
+            progress_permille: None,
+            status: String::new(),
+            failed: false,
+            restarting: false,
+        }
+    }
+
     fn is_compact(&self) -> bool {
         !matches!(self, Self::Available { .. })
     }
@@ -495,15 +508,7 @@ impl Dlg {
                     CheckResult::Available(bundle) => {
                         let b = *bundle;
                         app.sync_manual_update_result(Some(b.clone()));
-                        self.state = DialogState::Available {
-                            bundle: b,
-                            changelog: ChangelogView::default(),
-                            pending: None,
-                            progress_permille: None,
-                            status: String::new(),
-                            failed: false,
-                            restarting: false,
-                        };
+                        self.state = DialogState::available(b);
                         self.reset_interaction();
                         (true, false, true)
                     }
@@ -732,34 +737,17 @@ fn show_dialog(hwnd: HWND, command: SHOW_WINDOW_CMD) -> bool {
     }
 }
 
-/// 打开或激活更新提示弹窗，展示所有未安装版本的折叠更新日志与一键更新按钮。
+/// 在主线程同步刷新已有弹窗，不抢占前台焦点，也不通过消息传递裸指针。
+pub(crate) fn refresh_pending(hwnd: HWND) {
+    unsafe {
+        let _ = SendMessageW(hwnd, WM_APP_REFRESH_BUNDLE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 新建更新提示弹窗，展示所有未安装版本的折叠更新日志与一键更新按钮。
 pub fn open(app: &mut App, bundle: UpdateBundle) -> bool {
     let version = bundle.version.clone();
-    unsafe {
-        if !app.update_hwnd.is_invalid() && IsWindow(app.update_hwnd).as_bool() {
-            let boxed = Box::into_raw(Box::new(bundle)) as isize;
-            let refreshed = SendMessageW(app.update_hwnd, WM_APP_REFRESH_BUNDLE, WPARAM(0), LPARAM(boxed));
-            let shown = show_dialog(app.update_hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(app.update_hwnd);
-            if shown && refreshed.0 != 0 {
-                app.mark_update_shown(version);
-                return true;
-            }
-            return false;
-        }
-    }
-    let shown = create_dialog_window(
-        app,
-        DialogState::Available {
-            bundle,
-            changelog: ChangelogView::default(),
-            pending: None,
-            progress_permille: None,
-            status: String::new(),
-            failed: false,
-            restarting: false,
-        },
-    );
+    let shown = create_dialog_window(app, DialogState::available(bundle));
     if shown {
         app.mark_update_shown(version);
     }
@@ -1185,30 +1173,25 @@ fn handle(
                 LRESULT(0)
             }
             WM_APP_REFRESH_BUNDLE => {
-                let next = *Box::from_raw(lparam.0 as *mut UpdateBundle);
-                if !dlg.state.is_installing_or_restarting() {
-                    let same_version = matches!(
-                        &dlg.state,
-                        DialogState::Available { bundle, .. } if bundle.version == next.version
-                    );
-                    if !same_version {
-                        let _ = KillTimer(hwnd, TIMER_UPDATE);
-                        dlg.state = DialogState::Available {
-                            bundle: next,
-                            changelog: ChangelogView::default(),
-                            pending: None,
-                            progress_permille: None,
-                            status: String::new(),
-                            failed: false,
-                            restarting: false,
-                        };
-                        dlg.reset_interaction();
-                        dlg.sync_window_size();
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    return LRESULT(1);
+                // 手动检查、下载和重启期间保留待刷新结果，下一轮轮询再处理。
+                if dlg.state.is_busy() {
+                    return LRESULT(0);
                 }
-                LRESULT(0)
+                let Some(next) = app.take_pending_update_popup() else {
+                    return LRESULT(0);
+                };
+                if let DialogState::Available { bundle, .. } = &dlg.state {
+                    if update::stable_version(&bundle.version) >= update::stable_version(&next.version) {
+                        return LRESULT(0);
+                    }
+                }
+                // 标题、日志和下载按钮共用同一份新版信息，清除旧版的交互和失败状态。
+                app.mark_update_shown(next.version.clone());
+                dlg.state = DialogState::available(next);
+                dlg.reset_interaction();
+                dlg.sync_window_size();
+                let _ = InvalidateRect(hwnd, None, false);
+                LRESULT(1)
             }
             WM_APP_START_CHECK => {
                 if dlg.start_check() {
@@ -1471,6 +1454,37 @@ mod tests {
             }],
             local_path: None,
         }
+    }
+
+    #[test]
+    fn automatic_update_refreshes_open_dialog_and_download_target() {
+        crate::app::tests::with_test_dock(|app| unsafe {
+            // 在同一个原生窗口上模拟连续检测，不触发真实下载。
+            let release = |version: &str| {
+                let mut bundle = sample_bundle();
+                bundle.version = version.into();
+                bundle.notes[0].version = version.into();
+                bundle
+            };
+            app.simulate_auto_update(release("0.2.9"));
+            let hwnd = app.update_hwnd;
+            assert!(!hwnd.is_invalid());
+            app.simulate_auto_update(release("0.2.10"));
+            // 滞后的镜像结果也不能使下载目标回退。
+            app.simulate_auto_update(release("0.2.8"));
+            assert_eq!(app.update_hwnd, hwnd);
+            let dlg = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dlg);
+            assert_eq!(dlg.state.hero_display().0, "发现新版本 v0.2.10");
+            let DialogState::Available { bundle, .. } = &dlg.state else {
+                panic!("弹窗应保持可下载状态");
+            };
+            assert_eq!(bundle.version, "0.2.10");
+            assert_eq!(bundle.notes[0].version, "0.2.10");
+            assert_eq!(app.update.bundle.as_ref().unwrap().version, "0.2.10");
+            DestroyWindow(hwnd).unwrap();
+            app.simulate_auto_update(release("0.2.10"));
+            assert!(app.update_hwnd.is_invalid());
+        });
     }
 
     #[test]

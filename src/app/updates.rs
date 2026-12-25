@@ -40,7 +40,7 @@ pub struct UpdateState {
     worker: Option<Receiver<WorkerEvent>>,
     next_check: CheckSchedule,
     prompted_versions: HashSet<String>,
-    /// 启动台全屏遮罩可见期间暂缓弹出，收起后立即补弹。
+    /// 启动台遮挡或弹窗正忙时暂存最新版本，空闲后再展示。
     pending_popup: Option<UpdateBundle>,
 }
 
@@ -197,27 +197,29 @@ impl App {
         }
     }
 
-    /// 当启动台已隐藏且无正在交互的更新窗时，弹出暂缓的更新提醒弹窗。
+    /// 已有弹窗直接刷新内容，启动台遮罩只阻止新建窗口。
     pub(super) fn flush_pending_update_popup(&mut self) {
-        if self.exiting || self.launchpad_visible() {
+        if self.exiting || self.update.pending_popup.is_none() {
             return;
         }
-        let dialog_open = unsafe { !self.update_hwnd.is_invalid() && IsWindow(self.update_hwnd).as_bool() };
-        if dialog_open {
-            return;
-        }
-        let Some(bundle) = self.update.pending_popup.take() else {
-            return;
-        };
         if !self.config.general.auto_check_update {
+            self.update.pending_popup = None;
             return;
         }
-        let ver = bundle.version.clone();
-        if !update::dialog::open(self, bundle) {
-            self.update.next_check = CheckSchedule::At(Instant::now() + RETRY_INTERVAL);
-        } else {
-            self.update.prompted_versions.insert(ver);
+        if unsafe { !self.update_hwnd.is_invalid() && IsWindow(self.update_hwnd).as_bool() } {
+            update::dialog::refresh_pending(self.update_hwnd);
+        } else if !self.launchpad_visible() {
+            if let Some(bundle) = self.update.pending_popup.take() {
+                if !update::dialog::open(self, bundle) {
+                    self.update.next_check = CheckSchedule::At(Instant::now() + RETRY_INTERVAL);
+                }
+            }
         }
+    }
+
+    /// 弹窗确认空闲后再取走结果，避免丢失下载期间发现的新版。
+    pub(crate) fn take_pending_update_popup(&mut self) -> Option<UpdateBundle> {
+        self.update.pending_popup.take()
     }
 
     fn start_available_update(&mut self) {
@@ -274,6 +276,12 @@ impl App {
         }
     }
 
+    /// 测试直接注入后台检测结果，避免访问真实发布渠道。
+    #[cfg(test)]
+    pub(crate) fn simulate_auto_update(&mut self, bundle: UpdateBundle) {
+        self.finish_update_check(true, CheckResult::Available(Box::new(bundle)));
+    }
+
     fn finish_update_check(&mut self, automatic: bool, result: CheckResult) {
         if automatic && !self.config.general.auto_check_update {
             return;
@@ -281,6 +289,12 @@ impl App {
         self.update.schedule_after_check(Instant::now(), &result);
         match result {
             CheckResult::Available(bundle) => {
+                // 镜像同步可能滞后，不能用较旧的检测结果覆盖已发现的新版。
+                if automatic && self.update.bundle.as_ref().is_some_and(|current| {
+                    update::stable_version(&current.version) > update::stable_version(&bundle.version)
+                }) {
+                    return;
+                }
                 let version = bundle.version.clone();
                 self.show_update_status(
                     &format!("发现新版本 v{version} · {}", bundle.channel.name()),
@@ -290,15 +304,8 @@ impl App {
                     crate::log::log(&format!("自动检测更新：发现 v{version}"));
                 }
                 if automatic && !self.update.prompted_versions.contains(&version) {
-                    if self.launchpad_visible()
-                        || unsafe { !self.update_hwnd.is_invalid() && IsWindow(self.update_hwnd).as_bool() }
-                    {
-                        self.update.pending_popup = Some((*bundle).clone());
-                    } else if update::dialog::open(self, (*bundle).clone()) {
-                        self.update.prompted_versions.insert(version);
-                    } else {
-                        self.update.next_check = CheckSchedule::At(Instant::now() + RETRY_INTERVAL);
-                    }
+                    self.update.pending_popup = Some((*bundle).clone());
+                    self.flush_pending_update_popup();
                 }
                 self.update.bundle = Some(bundle);
             }
