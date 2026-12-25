@@ -1160,6 +1160,8 @@ pub struct App {
     shell_alerts: HashMap<isize, u32>,
     /// 仅缓存影响 Dock 运行点的窗口，托盘状态仍由图标缓存管理。
     dock_alert_windows: HashSet<isize>,
+    /// 按固定托盘实例观察系统闪烁后的原生更新，独立于 Dock 的待查看状态。
+    tray_blinks: HashMap<String, crate::attention::state::TrayBlink>,
     /// 等待验证的图标更新，按注册项保留原生控件身份和事件时间。
     pending_evaluate: HashMap<String, (Vec<i32>, Instant)>,
     /// 应用进入前台后等待图标稳定再学习常态基线的键（值为标记时刻）。
@@ -1366,6 +1368,7 @@ pub fn run(launch: StartupLaunch) -> i32 {
         last_forced_tray_refresh: None,
         shell_alerts: HashMap::new(),
         dock_alert_windows: HashSet::new(),
+        tray_blinks: HashMap::new(),
         pending_evaluate: HashMap::new(),
         pending_learn: HashMap::new(),
         last_attention_log: None,
@@ -2891,9 +2894,9 @@ impl App {
         )
     }
 
-    /// Windows 只要求关注某个窗口。即使没有固定托盘图标，也只改变该窗口的 Dock 运行点。
+    /// 系统闪烁本身只点亮 Dock。独立观察固定托盘，避免把启动或抢焦点当成消息。
     fn on_shell_hook(&mut self, event: usize, lparam: isize) {
-        if event != HSHELL_FLASH_CODE || lparam == 0 || self.snap.fullscreen || !self.config.dock.show_running_dot {
+        if event != HSHELL_FLASH_CODE || lparam == 0 || self.snap.fullscreen {
             return;
         }
         let hwnd = HWND(lparam as *mut _);
@@ -2901,7 +2904,54 @@ impl App {
         if pid == 0 || pid == std::process::id() || hwnd == unsafe { GetForegroundWindow() } {
             return;
         }
-        self.note_window_flash(lparam, pid);
+        if self.config.dock.show_running_dot {
+            self.note_window_flash(lparam, pid);
+        }
+        if self.topbar_visible && self.config.topbar.tray_attention {
+            let now = Instant::now();
+            self.expire_tray_blinks(now);
+            for key in self.seen_instance_keys(pid, Some(lparam)) {
+                // 重复的系统请求不能重置正在累计的托盘更新次数。
+                self.tray_blinks.entry(key).or_insert_with(|| crate::attention::state::TrayBlink::new(lparam, pid, now));
+            }
+        }
+    }
+
+    /// 系统请求与同一控件的周期性重绘相互印证，不依赖恰好捕获空白帧或已学习常态图标。
+    fn observe_tray_blink(&mut self, target: &crate::attention::Target, now: Instant) {
+        let key = &target.key;
+        let Some(blink) = self.tray_blinks.get_mut(key) else { return };
+        if !blink.observe(&target.runtime_id, now) {
+            return;
+        }
+        let (pid, hwnd) = (blink.pid, blink.hwnd);
+        if !self.seen_instance_keys(pid, Some(hwnd)).contains(key) {
+            self.tray_blinks.remove(key);
+            return;
+        }
+        if self.tray_icons.raise_attention(key, Some(pid), AttentionReason::ShellHook) == Outcome::Raised {
+            crate::log::log(&format!("托盘提醒：窗口闪烁后确认连续三轮原生更新 实例={key}"));
+            self.schedule_tray_flash();
+            self.repaint_tray_frames();
+        }
+    }
+
+    /// 原生闪烁停止后清除对应托盘提醒，不能误清独立的像素提醒或未查看的 Dock 提醒。
+    fn expire_tray_blinks(&mut self, now: Instant) {
+        let mut stopped = false;
+        self.tray_blinks.retain(|key, blink| {
+            if !blink.expired(now) {
+                return true;
+            }
+            if self.tray_icons.attention_reason(key) == Some(AttentionReason::ShellHook) {
+                stopped |= self.tray_icons.stop_flash(key);
+            }
+            false
+        });
+        if stopped {
+            self.schedule_tray_flash();
+            self.repaint_tray_frames();
+        }
     }
 
     /// 重复闪烁合并为一个待查看窗口，不向托盘状态机发送事件。
@@ -2956,7 +3006,10 @@ impl App {
         }
         let attention_on = self.config.topbar.tray_attention && self.topbar_visible;
         match raw {
-            crate::attention::RawEvent::TrayIconUpdated { target, value_changed } => {
+            crate::attention::RawEvent::TrayIconUpdated { target, value_changed, name_at } => {
+                if let Some(at) = name_at.filter(|_| attention_on) {
+                    self.observe_tray_blink(&target, at);
+                }
                 if value_changed && attention_on {
                     // 控件重建后，上一个控件累计的确认次数作废。
                     if self.pending_evaluate.get(&target.key).is_some_and(|(id, _)| *id != target.runtime_id) {
@@ -3013,6 +3066,7 @@ impl App {
     fn mark_pending_learn(&mut self, pid: u32, hwnd: Option<isize>) {
         let now = Instant::now();
         for key in self.seen_instance_keys(pid, hwnd) {
+            self.tray_blinks.remove(&key);
             self.pending_evaluate.remove(&key);
             self.tray_icons.reset_alert_confirm(&key);
             // 不覆盖已有标记：频繁切换不应把稳定窗口反复清零，否则基线永远学不到。
@@ -3047,6 +3101,7 @@ impl App {
         ));
         if !self.config.topbar.tray_attention {
             self.tray_icons.clear_flashes();
+            self.tray_blinks.clear();
             self.pending_evaluate.clear();
         }
         if !self.config.dock.show_running_dot {
@@ -3082,8 +3137,10 @@ impl App {
     /// 立即停止指定托盘项的提醒（用户已点击该图标）。
     fn acknowledge_tray_item(&mut self, key: &str, uia_key: Option<&str>) {
         let mut stopped = self.tray_icons.stop_flash(key);
+        self.tray_blinks.remove(key);
         self.pending_evaluate.remove(key);
         if let Some(uia_key) = uia_key {
+            self.tray_blinks.remove(uia_key);
             self.pending_evaluate.remove(uia_key);
             stopped |= self.tray_icons.stop_flash(uia_key);
         }
@@ -3971,6 +4028,7 @@ impl App {
 
     fn on_slow(&mut self) {
         self.slow_ticks += 1;
+        self.expire_tray_blinks(Instant::now());
         self.check_guard(Self::start_guard);
         // 1Hz 校对顶部栏自身 mouse_in 状态，防止系统偶发漏发顶部栏 WM_MOUSELEAVE 导致悬停高亮或重入同步失效
         let cur_pt = cursor_pos();
@@ -4405,6 +4463,7 @@ impl App {
         self.tray_icons.clear_flashes();
         self.tray_icons.suppress_attention(ATTENTION_RESUBSCRIBE_SUPPRESS);
         // 旧缓存键全部失效，待判定/待学习状态必须一并丢弃。
+        self.tray_blinks.clear();
         self.pending_evaluate.clear();
         self.pending_learn.clear();
         crate::attention::update_targets(Vec::new());
@@ -8804,6 +8863,7 @@ pub(crate) mod tests {
             last_forced_tray_refresh: None,
             shell_alerts: HashMap::new(),
             dock_alert_windows: HashSet::new(),
+            tray_blinks: HashMap::new(),
             pending_evaluate: HashMap::new(),
             pending_learn: HashMap::new(),
             last_attention_log: None,
@@ -9232,6 +9292,35 @@ pub(crate) mod tests {
             assert_eq!(app.dock_alert_windows, HashSet::from([72]));
             app.acknowledge_window_flash(72, 7);
             assert!(app.dock_alert_windows.is_empty());
+        });
+    }
+
+    /// 回放微信实测的同值更新间隔，验证单次系统请求、重复回调和静默后的两端表现。
+    #[test]
+    fn tray_blink_confirms_repeated_name_events_without_an_icon_baseline() {
+        with_test_dock(|app| {
+            let key = "tray:1";
+            let mut bar = TopBar::new(std::ptr::null_mut(), app.docks[0].monitor, &app.config.topbar, &app.config.appearance).unwrap();
+            let mut item = test_tray_item(key, key, false);
+            item.owner_pid = Some(7);
+            item.app_hwnds = vec![71];
+            bar.tray_items.push(item);
+            bar.pinned.push(key.into());
+            app.topbars.push(bar);
+            let start = Instant::now();
+            let target = crate::attention::Target { key: key.into(), runtime_id: vec![42] };
+            app.note_window_flash(71, 7);
+            app.tray_blinks.insert(key.into(), crate::attention::state::TrayBlink::new(71, 7, start));
+            for ms in [0, 2, 9, 11, 474, 475, 490, 493, 982, 983, 996, 999, 1488] {
+                app.observe_tray_blink(&target, start + Duration::from_millis(ms));
+                assert_eq!(app.tray_icons.is_flashing(key), ms >= 982);
+            }
+            app.expire_tray_blinks(start + Duration::from_secs(3));
+            assert!(app.tray_icons.is_flashing(key));
+            app.expire_tray_blinks(start + Duration::from_secs(4));
+            assert!(!app.tray_icons.is_flashing(key));
+            assert!(app.dock_alert_windows.contains(&71));
+            app.topbars.pop().unwrap().destroy();
         });
     }
 

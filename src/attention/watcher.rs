@@ -62,8 +62,8 @@ pub struct Target {
 pub enum RawEvent {
     /// 某个已固定托盘图标的原生按钮刚被应用触碰。
     ///
-    /// 同值重抛只用于刷新像素。起闪前还必须用下一轮采样核对控件和注册项。
-    TrayIconUpdated { target: Target, value_changed: bool },
+    /// Name 回调保留原始时间，主线程繁忙时不能用消息出队间隔判断原生闪烁。
+    TrayIconUpdated { target: Target, value_changed: bool, name_at: Option<Instant> },
     /// 某个窗口进入前台（任意激活路径：Alt+Tab / 任务栏 / 开始菜单 / Win+Tab / Dock / 托盘 / 通知点击）。
     Foreground { hwnd: isize, pid: u32 },
     /// 某个应用窗口变为可见（被还原、重新显示）。上层窗口最小化或关闭后，
@@ -128,7 +128,7 @@ fn note_value(runtime_id: &[i32], property: i32, value: &str) -> bool {
     true
 }
 
-/// 限流记录"值未变化、仅用于刷新像素"的事件，避免高频重绘刷屏日志。
+/// 限流记录值未变化的托盘事件，避免高频重绘刷屏日志。
 fn note_repaint_only() {
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let now = Instant::now();
@@ -137,7 +137,7 @@ fn note_repaint_only() {
         return;
     }
     *last = Some(now);
-    crate::log::log("attention: 收到值未变化的托盘属性事件，仅用于刷新图标像素");
+    crate::log::log("attention: 收到值未变化的托盘属性事件");
 }
 
 fn post(event: RawEvent) {
@@ -187,6 +187,7 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for TrayPropertyWatcher_Impl 
         {
             return Ok(());
         }
+        let name_at = (propertyid == UIA_NamePropertyId).then(Instant::now);
         let Some(sender) = sender else { return Ok(()) };
         unsafe {
             let id = sender.CurrentAutomationId().map(|value| value.to_string()).unwrap_or_default();
@@ -196,14 +197,14 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for TrayPropertyWatcher_Impl 
             let runtime_id = crate::attention::element_runtime_id(sender);
             let target = find_target(&TARGETS.lock().unwrap_or_else(|e| e.into_inner()), &runtime_id).cloned();
             let Some(target) = target else { return Ok(()) };
-            // Explorer 重绘通知区时会对多个按钮抛出值未变化的事件。这类事件不能用于起闪，
+            // Explorer 重绘通知区时会对多个按钮抛出值未变化的事件。单次重抛不能直接起闪，
             // 但图标位图可能已经变了，所以仍要投递以刷新像素。
             let value = property_value(sender, propertyid);
             let value_changed = note_value(&runtime_id, propertyid.0, &value);
             if !value_changed {
                 note_repaint_only();
             }
-            post(RawEvent::TrayIconUpdated { target, value_changed });
+            post(RawEvent::TrayIconUpdated { target, value_changed, name_at });
         }
         Ok(())
     }

@@ -51,8 +51,61 @@ impl AlertConfirm {
 pub enum AttentionReason {
     /// 托盘图标被应用反复更新（Shell_NotifyIcon NIM_MODIFY）。
     IconUpdate,
-    /// 系统外壳报告该应用的窗口正在闪烁（HSHELL_FLASH）。
+    /// 系统窗口闪烁后，同实例托盘按钮也在持续闪烁。
     ShellHook,
+}
+
+/// 窗口闪烁只开启观察。微信等应用交替显示图标和空白时，提示文字仍可能完全相同。
+pub(crate) struct TrayBlink {
+    pub hwnd: isize,
+    pub pid: u32,
+    started: Instant,
+    runtime_id: Vec<i32>,
+    last: Option<Instant>,
+    rounds: u8,
+}
+
+impl TrayBlink {
+    /// 一次原生更新可在几十毫秒内重抛多次。按约半秒一轮计数，连续三轮才确认。
+    const MIN_GAP: Duration = Duration::from_millis(350);
+    const MAX_GAP: Duration = Duration::from_millis(700);
+    const REQUIRED: u8 = 3;
+
+    pub fn new(hwnd: isize, pid: u32, started: Instant) -> Self {
+        Self { hwnd, pid, started, runtime_id: Vec::new(), last: None, rounds: 0 }
+    }
+
+    /// 未确认的候选很快失效，已确认的提醒则允许短暂漏报，静默两秒后解除。
+    pub fn expired(&self, now: Instant) -> bool {
+        if self.rounds >= Self::REQUIRED {
+            return self.last.is_none_or(|last| now.saturating_duration_since(last) >= IDLE_STOP);
+        }
+        now.saturating_duration_since(self.started) >= Duration::from_secs(5)
+    }
+
+    /// 只在首次确认时返回 true。忽略同一轮重复回调，不延长观察期或反复重启动画。
+    pub fn observe(&mut self, id: &[i32], now: Instant) -> bool {
+        if id.is_empty() || now < self.started || self.expired(now) {
+            return false;
+        }
+        if self.runtime_id.is_empty() {
+            self.runtime_id.extend_from_slice(id);
+        } else if self.runtime_id != id {
+            return false;
+        }
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last);
+            if gap < Self::MIN_GAP {
+                return false;
+            }
+            if gap > Self::MAX_GAP && self.rounds < Self::REQUIRED {
+                self.rounds = 0;
+            }
+        }
+        self.last = Some(now);
+        self.rounds = self.rounds.saturating_add(1);
+        self.rounds == Self::REQUIRED
+    }
 }
 
 /// 渲染所需的提醒视觉状态。
@@ -315,6 +368,19 @@ mod tests {
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
+    }
+
+    /// 登录时的集中重绘、随机刷新、跨实例更新均不能独立凑出闪烁。
+    #[test]
+    fn tray_blink_rejects_startup_bursts_and_stale_events() {
+        let start = Instant::now();
+        let mut blink = TrayBlink::new(71, 7, start);
+        for ms in [0, 2, 10, 20, 1000, 2000, 2500] {
+            assert!(!blink.observe(&[1], at(start, ms)));
+        }
+        assert!(!blink.observe(&[2], at(start, 3000)));
+        assert!(blink.expired(at(start, 5000)));
+        assert!(!blink.observe(&[1], at(start, 5000)));
     }
 
     #[test]
