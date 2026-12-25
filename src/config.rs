@@ -49,6 +49,11 @@ fn default_roundness() -> u8 {
     1
 }
 
+/// 旧配置缺少独立周期时，每五分钟重建一次图标。
+fn default_icon_rebuild_interval_secs() -> u32 {
+    300
+}
+
 fn default_scan_interval_secs() -> u32 {
     30
 }
@@ -464,6 +469,9 @@ pub struct LaunchpadCfg {
     /// 后台定时扫描刷新间隔（秒，0 表示关闭定时扫描，默认 30）
     #[serde(default = "default_scan_interval_secs")]
     pub scan_interval_secs: u32,
+    /// 自动重建图标缓存的周期（秒），0 仅关闭图标重建。
+    #[serde(default = "default_icon_rebuild_interval_secs")]
+    pub icon_rebuild_interval_secs: u32,
     /// 是否启用安装/卸载事件驱动监听（默认开启）
     #[serde(default = "default_true")]
     pub event_watch_enabled: bool,
@@ -488,6 +496,7 @@ impl Default for LaunchpadCfg {
             manual: Vec::new(),
             folders: Vec::new(),
             scan_interval_secs: default_scan_interval_secs(),
+            icon_rebuild_interval_secs: default_icon_rebuild_interval_secs(),
             event_watch_enabled: true,
             scan_on_show: false,
             refresh_changed_icons: true,
@@ -510,6 +519,10 @@ impl LaunchpadCfg {
             self.grid_rows.clamp(3, 8)
         };
         self.scan_interval_secs = snap_scan_interval_secs(self.scan_interval_secs);
+        // 非法周期恢复默认档，避免过于频繁地清空磁盘缓存。
+        if !matches!(self.icon_rebuild_interval_secs, 0 | 60 | 300 | 600 | 1800 | 3600) {
+            self.icon_rebuild_interval_secs = default_icon_rebuild_interval_secs();
+        }
         self.sanitize_folders();
         self
     }

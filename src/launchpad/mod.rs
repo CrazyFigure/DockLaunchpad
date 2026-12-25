@@ -76,6 +76,8 @@ const TIMER_FADE: usize = 1;
 const TIMER_SLIDE: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
 const TIMER_AUTO_SCAN: usize = 4;
+// 图标重建与应用目录扫描独立计时。
+const TIMER_ICON_REBUILD: usize = 5;
 const TIMER_DRAG_EDGE: usize = 6;
 const TIMER_LAUNCH_HIDE: usize = 7;
 const TIMER_GESTURE_BACKGROUND: usize = 8;
@@ -1043,6 +1045,7 @@ impl Launchpad {
         }
         self.rebuild_view();
         self.sync_scan_timer();
+        self.sync_icon_rebuild_timer();
         self.sync_watcher();
         self.start_scan_with(ScanKind::Startup);
         self.ensure_wallpaper_async();
@@ -1322,7 +1325,12 @@ impl Launchpad {
     /// 供宿主设置页批量同步启动台与手势配置，立即生效。
     pub fn apply_config(&mut self, cfg: &LaunchpadCfg, gestures: &GesturesCfg) {
         let old_blur = self.settings.use_wallpaper_blur;
+        // 其他设置变动不能推迟下一次重建。
+        let interval_changed = self.settings.icon_rebuild_interval_secs != cfg.icon_rebuild_interval_secs;
         self.settings = cfg.clone();
+        if interval_changed {
+            self.sync_icon_rebuild_timer();
+        }
         self.gestures = gestures.clone();
         self.rebuild_view();
         self.apply_icon_size();
@@ -1389,6 +1397,20 @@ impl Launchpad {
             if !self.exiting && self.settings.scan_interval_secs > 0 {
                 let ms = self.settings.scan_interval_secs.saturating_mul(1000).max(1000);
                 let _ = SetTimer(self.hwnd, TIMER_AUTO_SCAN, ms, None);
+            }
+        }
+    }
+
+    /// 启动或切换周期时重设计时器，关闭后保留现有缓存。
+    fn sync_icon_rebuild_timer(&self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        let secs = self.settings.icon_rebuild_interval_secs;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ICON_REBUILD);
+            if !self.exiting && secs > 0 {
+                let _ = SetTimer(self.hwnd, TIMER_ICON_REBUILD, secs.saturating_mul(1000), None);
             }
         }
     }
@@ -2964,6 +2986,7 @@ impl Launchpad {
         unsafe {
             if !self.hwnd.is_invalid() {
                 let _ = KillTimer(self.hwnd, TIMER_AUTO_SCAN);
+                let _ = KillTimer(self.hwnd, TIMER_ICON_REBUILD);
                 let _ = KillTimer(self.hwnd, TIMER_DRAG_EDGE);
                 let _ = KillTimer(self.hwnd, TIMER_LAUNCH_HIDE);
             }
@@ -3167,6 +3190,7 @@ impl Launchpad {
                 self.sync_hi_res_timer();
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_AUTO_SCAN);
+                    let _ = KillTimer(self.hwnd, TIMER_ICON_REBUILD);
                 }
                 if let Some(mut w) = self.watcher.take() {
                     w.stop();
@@ -3303,6 +3327,12 @@ impl Launchpad {
                     }
                     TIMER_AUTO_SCAN => {
                         self.start_scan_with(ScanKind::Periodic);
+                    }
+                    TIMER_ICON_REBUILD => {
+                        // 忽略关闭后残留的定时消息，自动重建不刷新壁纸。
+                        if !self.exiting && self.settings.icon_rebuild_interval_secs > 0 {
+                            self.rebuild_all_icons();
+                        }
                     }
                     TIMER_DRAG_EDGE => {
                         let flip_dir = self.icon_drag.as_ref().and_then(|d| {

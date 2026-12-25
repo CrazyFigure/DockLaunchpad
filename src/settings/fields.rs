@@ -57,6 +57,7 @@ pub enum Field {
     LpGridCols,
     LpGridRows,
     LpScanInterval,
+    LpIconRebuildInterval,
     LpScanOnShow,
     LpEventWatch,
     LpRefreshChangedIcons,
@@ -137,6 +138,15 @@ const LP_ICON_SIZE_OPTS: Options = &[
 const LP_ROUNDNESS_OPTS: Options = &[("0", "微圆角"), ("1", "标准"), ("2", "圆润")];
 const LP_GRID_COLS_OPTS: Options = &[("0", "自动"), ("5", "5 列"), ("6", "6 列"), ("7", "7 列"), ("8", "8 列"), ("9", "9 列")];
 const LP_GRID_ROWS_OPTS: Options = &[("0", "自动"), ("3", "3 行"), ("4", "4 行"), ("5", "5 行"), ("6", "6 行")];
+// 重建涉及磁盘缓存，最短周期为一分钟。
+const LP_ICON_REBUILD_INTERVAL_OPTS: Options = &[
+    ("60", "1 分钟"),
+    ("300", "5 分钟"),
+    ("600", "10 分钟"),
+    ("1800", "30 分钟"),
+    ("3600", "1 小时"),
+    ("0", "关闭"),
+];
 const LP_SCAN_INTERVAL_OPTS: Options = &[
     ("10", "10 秒"),
     ("20", "20 秒"),
@@ -209,6 +219,7 @@ impl Field {
             Field::LpRoundness => "图标圆角风格",
             Field::LpGridCols => "每页列数",
             Field::LpGridRows => "每页行数",
+            Field::LpIconRebuildInterval => "自动重建图标缓存",
             Field::LpScanInterval => "后台定时扫描",
             Field::LpScanOnShow => "打开启动台时静默刷新",
             Field::LpEventWatch => "事件驱动即时感知安装/卸载",
@@ -251,6 +262,7 @@ impl Field {
             Field::LpRoundness => "控制启动台应用图标方形边框的圆角弧度。",
             Field::LpGridCols => "「自动」按显示器分辨率与缩放比动态适配推荐列数。",
             Field::LpGridRows => "「自动」按显示器分辨率与缩放比动态适配推荐行数。",
+            Field::LpIconRebuildInterval => "定期清空并重新提取启动台图标，不影响应用扫描。",
             Field::LpScanInterval => "后台定期复检快捷方式与已安装应用目录。",
             Field::LpScanOnShow => "每次打开启动台后（至少间隔 5 秒）静默检查应用列表变化。",
             Field::LpEventWatch => "通过系统文件变更事件秒级同步桌面、开始菜单与商店应用增删。",
@@ -285,7 +297,8 @@ impl Field {
                 format!("半径为图标边长的 {}%", (ratio * 1000.0).round() / 10.0)
             }
             Field::LpScanInterval if value == "0" => "停用定时扫描".to_string(),
-            Field::LpScanInterval => format!("{value} 秒"),
+            Field::LpIconRebuildInterval if value == "0" => "停用自动重建".to_string(),
+            Field::LpScanInterval | Field::LpIconRebuildInterval => format!("{value} 秒"),
             Field::TriggerEdge | Field::LpGridCols | Field::LpGridRows => label.to_string(),
             _ => return None,
         };
@@ -447,6 +460,11 @@ impl Field {
                 let v = if c.launchpad.grid_rows == 0 { 0 } else { c.launchpad.grid_rows.clamp(3, 6) };
                 return Some((nearest_opt(v as f32, LP_GRID_ROWS_OPTS), LP_GRID_ROWS_OPTS));
             }
+            Field::LpIconRebuildInterval => {
+                let secs = c.launchpad.icon_rebuild_interval_secs;
+                let idx = nearest_opt(secs as f32, LP_ICON_REBUILD_INTERVAL_OPTS);
+                return Some((idx, LP_ICON_REBUILD_INTERVAL_OPTS));
+            }
             Field::LpScanInterval => {
                 let secs = snap_scan_interval_secs(c.launchpad.scan_interval_secs);
                 let idx = LP_SCAN_INTERVAL_OPTS
@@ -499,6 +517,9 @@ impl Field {
             Field::LpRoundness => if let Some(v) = pick_f(LP_ROUNDNESS_OPTS) { c.launchpad.icon_roundness = v.round() as u8; },
             Field::LpGridCols => if let Some(v) = pick_f(LP_GRID_COLS_OPTS) { c.launchpad.grid_cols = v.round() as i32; },
             Field::LpGridRows => if let Some(v) = pick_f(LP_GRID_ROWS_OPTS) { c.launchpad.grid_rows = v.round() as i32; },
+            Field::LpIconRebuildInterval => if let Some(v) = pick_f(LP_ICON_REBUILD_INTERVAL_OPTS) {
+                c.launchpad.icon_rebuild_interval_secs = v as u32;
+            },
             Field::LpScanInterval => if let Some(v) = pick_f(LP_SCAN_INTERVAL_OPTS) { c.launchpad.scan_interval_secs = v.round() as u32; },
             _ => {}
         };
@@ -562,6 +583,21 @@ mod tests {
             assert!(field.choice_tip(&cfg, index).unwrap().contains(expected), "{field:?}");
         }
         assert!(Field::ShowDelay.choice_tip(&cfg, usize::MAX).is_none());
+    }
+
+    /// 旧配置即使关闭应用扫描，仍按默认周期重建图标，各档位可独立保存。
+    #[test]
+    fn icon_rebuild_interval_round_trips_independently() {
+        let mut cfg: Config = serde_json::from_str(r#"{"launchpad":{"scan_interval_secs":0}}"#).unwrap();
+        assert_eq!(cfg.launchpad.icon_rebuild_interval_secs, 300);
+        let field = Field::LpIconRebuildInterval;
+        for (index, secs) in [60, 300, 600, 1800, 3600, 0].into_iter().enumerate() {
+            field.set_choice(&mut cfg, index);
+            cfg = serde_json::from_str::<Config>(&serde_json::to_string(&cfg).unwrap()).unwrap().normalized();
+            assert_eq!(cfg.launchpad.icon_rebuild_interval_secs, secs);
+            assert_eq!(field.get_choice(&cfg).unwrap().0, index);
+            assert_eq!(cfg.launchpad.scan_interval_secs, 0);
+        }
     }
 
     #[test]

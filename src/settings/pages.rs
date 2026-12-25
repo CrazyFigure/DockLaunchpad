@@ -133,6 +133,7 @@ fn page_parts(page: Page) -> (Vec<Row>, Vec<Row>, Option<Row>) {
                 Row::Choice(Field::LpGridRows),
                 Row::Section("应用管理"),
                 Row::Choice(Field::LpScanInterval),
+                Row::Choice(Field::LpIconRebuildInterval),
                 Row::QuickActions,
             ],
             vec![

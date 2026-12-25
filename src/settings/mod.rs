@@ -1296,7 +1296,8 @@ impl Dlg {
 
         let x0 = content.left;
         let x1 = content.right - self.px(2.0);
-        let gap = self.px(10.0);
+        // 启动台保留两行周期选项，缩小卡片间距以便收起更多设置时单屏显示。
+        let gap = self.px(if self.page == Page::Launchpad { 5.0 } else { 10.0 });
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut cards: Vec<RECT> = Vec::new();
         let mut y = content.top - self.scroll;
@@ -3974,6 +3975,23 @@ mod tests {
                 assert!(text.contains(&format!("（{value} ms）")));
                 assert!(measure_text(dc, text, dlg.font_tip).0 + dlg.px(44.0) <= layout.w);
             }
+
+            // 启动台新增的周期行应完整显示标题，每档都能独立命中并显示提示。
+            dlg.navigate(Page::Launchpad, app);
+            let layout = dlg.layout(dc, app);
+            let field = Field::LpIconRebuildInterval;
+            let ri = dlg.hit_row(Hit::Choice(field, 0)).unwrap();
+            let geom = dlg.geom(dc, app, &layout, ri);
+            assert!(measure_text(dc, field.title(), dlg.font_body).0 <= geom.label.right - geom.label.left);
+            assert_eq!(geom.choice.len(), 6);
+            for (i, rect) in geom.choice.iter().enumerate() {
+                let hit = dlg.hit_test(&layout, dc, app, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                assert_eq!(hit, Hit::Choice(field, i));
+                dlg.update_tip(&layout, app, dc, hit);
+                let (_, anchor, text) = dlg.tip_pending.as_ref().unwrap();
+                assert_eq!(anchor, rect);
+                assert!(measure_text(dc, text, dlg.font_tip).0 + dlg.px(44.0) <= layout.w);
+            }
             let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         });
     }
@@ -4228,6 +4246,7 @@ mod tests {
             (Page::Dock, Row::Choice(Field::BottomOffset)),
             (Page::Topbar, Row::Choice(Field::ColorSpeed)),
             (Page::Launchpad, Row::Choice(Field::LpScanInterval)),
+            (Page::Launchpad, Row::Choice(Field::LpIconRebuildInterval)),
         ] {
             let rows = pages::rows(page, false);
             assert!(rows.iter().take_while(|r| **r != Row::MoreToggle(false)).any(|r| *r == row));
@@ -4304,6 +4323,7 @@ mod tests {
         cfg.topbar.color_transition_ms = 300;
         cfg.topbar.adaptive_color_exclude.push("demo.exe".into());
         cfg.launchpad.scan_interval_secs = 0;
+        cfg.launchpad.icon_rebuild_interval_secs = 0;
 
         reset_page_fields(Page::General, &mut cfg, &Config::default());
         assert!(cfg.general.elevate_for_admin_windows);
@@ -4324,6 +4344,7 @@ mod tests {
 
         reset_page_fields(Page::Launchpad, &mut cfg, &Config::default());
         assert_eq!(cfg.launchpad.scan_interval_secs, Config::default().launchpad.scan_interval_secs);
+        assert_eq!(cfg.launchpad.icon_rebuild_interval_secs, 300);
 
         dlg.dispose();
     }
